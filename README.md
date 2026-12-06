@@ -213,7 +213,6 @@ researchmind ai/
 │   │       ├── fact_verification_agent.py # Claim verification & contradiction detection
 │   │       ├── judge_agent.py        # Disputed-evidence conflict resolution
 │   │       └── report_agent.py       # 4-section synthesis + citation-support auditing
-│   └── test_*.py                     # Comprehensive automated pytest suite (189+ tests)
 └── frontend/
     ├── package.json
     ├── vite.config.js
@@ -311,13 +310,10 @@ npm run dev
 
 ---
 
-## Testing & Verification
+## Verification
 
-### Backend Offline Test Suite
-From the repository root:
-```powershell
-.\backend\.venv\Scripts\python.exe -m pytest backend\ -k "not fallback_uses_query and not multi_domain_context" --tb=short -q
-```
+### Backend Health Check
+Start the API server (`uvicorn app.main:app --reload`) and verify `GET http://127.0.0.1:8000/health` returns `200 OK`, or browse interactive API docs at `http://127.0.0.1:8000/docs`.
 
 ### Frontend Lint & Production Build
 ```powershell

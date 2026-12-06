@@ -1,0 +1,147 @@
+{
+  "version": 1,
+  "full_text_license_allowlist": [
+    "CC0-1.0",
+    "CC-BY-4.0",
+    "PDM-1.0"
+  ],
+  "sources": [
+    {
+      "id": "europe-pmc-open-access",
+      "title": "Europe PMC Open Access subset",
+      "url": "https://europepmc.org/",
+      "allowed_hosts": ["europepmc.org"],
+      "domains": ["scientific_research", "healthcare", "general"],
+      "full_text_policy": "per_record_license",
+      "allowed_licenses": ["CC0-1.0", "CC-BY-4.0"],
+      "notes": "Ingest an individual article only after checking its own license and attribution."
+    },
+    {
+      "id": "openstax-biology-2e",
+      "title": "OpenStax Biology 2e",
+      "url": "https://openstax.org/books/biology-2e/pages/preface",
+      "domains": ["scientific_research", "agriculture", "education", "healthcare", "general"],
+      "full_text_policy": "metadata_only",
+      "license": "CC BY-NC-SA 4.0",
+      "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "notes": "The book's non-commercial license is not suitable for default full-text ingestion while project use remains unspecified."
+    },
+    {
+      "id": "telangana-government",
+      "title": "Government of Telangana",
+      "url": "https://www.telangana.gov.in/",
+      "domains": ["government_policy", "general"],
+      "full_text_policy": "metadata_only",
+      "notes": "Use as an official discovery link; no blanket corpus reuse terms were verified."
+    },
+    {
+      "id": "india-code",
+      "title": "India Code",
+      "url": "https://www.indiacode.nic.in/",
+      "domains": ["law", "government_policy", "general"],
+      "full_text_policy": "metadata_only",
+      "notes": "Use source links and verify reuse rights for each item before full-text ingestion."
+    },
+    {
+      "id": "icar",
+      "title": "Indian Council of Agricultural Research",
+      "url": "https://icar.org.in/",
+      "domains": ["agriculture", "scientific_research", "general"],
+      "full_text_policy": "metadata_only",
+      "notes": "Use source links; publication-specific rights have not been verified."
+    },
+    {
+      "id": "eric",
+      "title": "Education Resources Information Center",
+      "url": "https://eric.ed.gov/",
+      "domains": ["education", "scientific_research", "general"],
+      "full_text_policy": "metadata_only",
+      "notes": "Full-text permissions vary by record; use links unless the individual record's license is verified."
+    },
+    {
+      "id": "nist",
+      "title": "National Institute of Standards and Technology",
+      "url": "https://www.nist.gov/",
+      "domains": ["technology", "scientific_research", "general"],
+      "full_text_policy": "metadata_only",
+      "notes": "Use source links; publication and third-party material rights must be checked per item."
+    },
+    {
+      "id": "nhtsa",
+      "title": "National Highway Traffic Safety Administration",
+      "url": "https://www.nhtsa.gov/",
+      "domains": ["automotive", "technology", "general"],
+      "full_text_policy": "metadata_only",
+      "notes": "Use source links; no blanket full-text reuse claim is made by this manifest."
+    },
+    {
+      "id": "doaj-open-access",
+      "title": "Directory of Open Access Journals (DOAJ)",
+      "url": "https://doaj.org/",
+      "allowed_hosts": ["doaj.org", "doi.org"],
+      "domains": [
+        "scientific_research",
+        "agriculture",
+        "government_policy",
+        "education",
+        "law",
+        "healthcare",
+        "technology",
+        "automotive",
+        "general"
+      ],
+      "full_text_policy": "per_record_license",
+      "allowed_licenses": ["CC0-1.0", "CC-BY-4.0"],
+      "notes": "Ingest only articles whose individual DOAJ journal license explicitly declares CC BY or CC0."
+    },
+    {
+      "id": "us-gov-public-domain",
+      "title": "U.S. Federal Public Domain Records (ClinicalTrials.gov, Federal Register)",
+      "url": "https://www.federalregister.gov/",
+      "allowed_hosts": [
+        "clinicaltrials.gov",
+        "www.federalregister.gov",
+        "federalregister.gov",
+        "www.nist.gov",
+        "nist.gov",
+        "www.nhtsa.gov",
+        "nhtsa.gov"
+      ],
+      "domains": [
+        "scientific_research",
+        "agriculture",
+        "government_policy",
+        "education",
+        "law",
+        "healthcare",
+        "technology",
+        "automotive",
+        "general"
+      ],
+      "full_text_policy": "per_record_license",
+      "allowed_licenses": ["PDM-1.0", "CC0-1.0"],
+      "notes": "Official U.S. Government works in the public domain under 17 U.S.C. 105."
+    },
+    {
+      "id": "worldbank-cc-by",
+      "title": "World Bank Open Knowledge & Documents",
+      "url": "https://documents.worldbank.org/",
+      "allowed_hosts": [
+        "documents.worldbank.org",
+        "openknowledge.worldbank.org",
+        "search.worldbank.org"
+      ],
+      "domains": [
+        "government_policy",
+        "agriculture",
+        "education",
+        "healthcare",
+        "technology",
+        "general"
+      ],
+      "full_text_policy": "per_record_license",
+      "allowed_licenses": ["CC-BY-4.0"],
+      "notes": "World Bank Open Access publications licensed under CC BY 4.0."
+    }
+  ]
+}

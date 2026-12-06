@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -243,7 +242,10 @@ def inspect_research_memory(
     Find similar research, inspect its evidence, assess freshness,
     and decide whether evidence can be reused.
 
-    Old evidence is reused only when the freshness decision permits it.
+    CONTRACT: freshness_results contains ONE RECORD PER EVIDENCE ITEM,
+    keyed by evidence_id, so a consumer can verify that EVERY item it is
+    about to reuse is individually fresh. Source assessments are cached
+    per source_id, so this costs no extra freshness work.
     """
 
     domain = normalize_domain(domain)
@@ -288,39 +290,47 @@ def inspect_research_memory(
 
     freshness_results = []
     evidence_results = []
-    checked_source_ids = set()
+    assessment_cache: dict[str, dict] = {}
 
     for index, item in enumerate(previous_evidence, start=1):
-        source = None
-        assessment = None
+        metadata = get_evidence_metadata(item)
 
+        evidence_id = str(
+            metadata.get("id")
+            or metadata.get("evidence_id")
+            or f"M{index}"
+        )
+
+        source = None
         if item.source_id:
             source = db.get(Source, item.source_id)
 
-        metadata = get_evidence_metadata(item)
-
-        # Assess each linked source only once.
         if source:
             source_key = str(source.id)
 
-            if source_key not in checked_source_ids:
-                assessment = assess_source_freshness(
+            # Assess each linked source once, then fan out per evidence item.
+            if source_key not in assessment_cache:
+                assessment_cache[source_key] = assess_source_freshness(
                     source=source,
                     domain=domain,
                 )
 
-                freshness_results.append({
-                    "source_id": source_key,
-                    "title": source.title,
-                    **assessment,
-                })
-
-                checked_source_ids.add(source_key)
+            freshness_results.append({
+                "evidence_id": evidence_id,
+                "id": evidence_id,
+                "source_id": source_key,
+                "source_url": source.url,
+                "title": source.title,
+                **assessment_cache[source_key],
+            })
 
         else:
-            # Evidence without a linked source cannot be assumed fresh.
+            # Evidence without a linked source can never be assumed fresh.
             freshness_results.append({
+                "evidence_id": evidence_id,
+                "id": evidence_id,
                 "source_id": None,
+                "source_url": metadata.get("url"),
                 "title": (
                     metadata.get("title")
                     or "Document or unlinked evidence"
@@ -333,16 +343,10 @@ def inspect_research_memory(
                 "age_days": None,
             })
 
-        # Support both the old and updated persistence formats.
-        evidence_id = (
-            metadata.get("id")
-            or metadata.get("evidence_id")
-            or f"M{index}"
-        )
-
         evidence_results.append({
-            "id": str(evidence_id),
-            "evidence_id": str(evidence_id),
+            "id": evidence_id,
+            "evidence_id": evidence_id,
+            "source_id": str(item.source_id) if item.source_id else None,
             "evidence_type": item.evidence_type,
             "source_type": item.evidence_type,
             "evidence_text": item.evidence_text,
@@ -367,6 +371,9 @@ def inspect_research_memory(
                 if source
                 else metadata.get("url")
             ),
+            "doi": metadata.get("doi"),
+            "authors": metadata.get("authors"),
+            "venue": metadata.get("venue"),
             "page_number": metadata.get("page_number"),
             "published_date": (
                 metadata.get("published_date")
@@ -376,7 +383,12 @@ def inspect_research_memory(
                     else None
                 )
             ),
+            "retrieval_date": metadata.get("retrieval_date"),
+            "freshness_status": str(
+                freshness_results[-1].get("status", "UNVERIFIED")
+            ).lower(),
             "relevance_score": metadata.get("relevance_score"),
+            "memory_similarity": best_memory["similarity"],
             "from_memory": True,
         })
 
@@ -391,3 +403,104 @@ def inspect_research_memory(
         "freshness_results": freshness_results,
         "previous_evidence": evidence_results,
     }
+
+
+def search_relevant_memory_evidence(
+    db: Session,
+    user: User,
+    query: str,
+    domain: str | None = None,
+    limit: int = 8,
+    min_similarity: float = 0.45,
+) -> list[dict]:
+    """Retrieve semantically relevant Evidence items across prior completed runs."""
+    if db is None or user is None or not str(query or "").strip():
+        return []
+
+    import re
+
+    normalized_domain = normalize_domain(domain) if domain else None
+    query_embedding = generate_query_embedding(query)
+    distance = Evidence.embedding.cosine_distance(query_embedding).label("distance")
+    query_tokens = {
+        tok
+        for tok in re.findall(r"[a-z0-9]{4,}", str(query or "").lower())
+        if tok not in {"what", "when", "where", "which", "with", "from", "that", "this", "have", "does", "about", "into", "their", "there", "these", "those", "could", "would", "should"}
+    }
+
+    rows = (
+        db.query(Evidence, ResearchRun, Source, distance)
+        .join(ResearchRun, Evidence.research_run_id == ResearchRun.id)
+        .join(ResearchSession, ResearchRun.session_id == ResearchSession.id)
+        .outerjoin(Source, Evidence.source_id == Source.id)
+        .filter(ResearchSession.user_id == user.id)
+        .filter(ResearchRun.status == "completed")
+        .filter(Evidence.embedding.isnot(None))
+        .order_by(distance)
+        .limit(max(limit * 4, 24))
+        .all()
+    )
+
+    candidates: list[dict] = []
+    seen_keys: set[str] = set()
+    for index, (item, run, source, dist_val) in enumerate(rows, start=1):
+        if dist_val is None:
+            continue
+        similarity = 1.0 - float(dist_val)
+        if similarity < min_similarity:
+            continue
+        metadata = get_evidence_metadata(item)
+        item_title = (source.title if source else metadata.get("title")) or ""
+        # Between 0.45 and 0.60, require lexical topic overlap (>=2 content tokens)
+        # so multi-angle related queries recall relevant stored evidence without noise.
+        if similarity < 0.60 and query_tokens:
+            haystack = f"{item_title} {item.evidence_text}".lower()
+            shared = sum(1 for tok in query_tokens if tok in haystack)
+            if shared < 2:
+                continue
+        dedupe_key = str(
+            (source.url if source else metadata.get("url"))
+            or metadata.get("document_chunk_id")
+            or item.evidence_text[:120]
+        ).strip().lower()
+        if dedupe_key in seen_keys:
+            continue
+        seen_keys.add(dedupe_key)
+
+        freshness = (
+            assess_source_freshness(source=source, domain=normalized_domain or run.domain or "general")
+            if source
+            else {
+                "status": "UNVERIFIED",
+                "reason": "No linked source record for freshness assessment.",
+                "age_days": None,
+            }
+        )
+        eid = f"M{len(candidates) + 1}"
+        candidates.append({
+            "id": eid,
+            "evidence_id": eid,
+            "source_id": str(item.source_id) if item.source_id else None,
+            "source_type": item.evidence_type or "research_memory",
+            "title": (source.title if source else metadata.get("title")) or "Previous research evidence",
+            "url": source.url if source else metadata.get("url"),
+            "doi": metadata.get("doi"),
+            "authors": metadata.get("authors"),
+            "venue": metadata.get("venue"),
+            "content": item.evidence_text,
+            "page_number": metadata.get("page_number"),
+            "published_date": (
+                metadata.get("published_date")
+                or (source.published_at.isoformat() if source and source.published_at else None)
+            ),
+            "retrieval_date": metadata.get("retrieval_date"),
+            "freshness_status": str(freshness.get("status", "UNVERIFIED")).lower(),
+            "freshness_reason": freshness.get("reason"),
+            "relevance_score": round(similarity, 4),
+            "from_memory": True,
+            "original_research_run_id": str(run.id),
+        })
+        if len(candidates) >= limit:
+            break
+
+    return candidates

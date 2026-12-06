@@ -1,0 +1,1891 @@
+﻿"""Generate the user-facing four-section research report."""
+
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+from typing import Any
+
+from app.config import settings
+from app.services.llm import create_chat_completion
+
+logger = logging.getLogger(__name__)
+
+MAX_EVIDENCE_ITEMS = 15
+MAX_EVIDENCE_CHARS = 1600
+MAX_INSIGHTS = 20
+MAX_REPORT_TOKENS = 3000
+MAX_CITATION_AUDIT_TOKENS = 2000
+
+CITATION_RE = re.compile(r"\[(E|M)(\d+)\]", re.IGNORECASE)
+TOKEN_RE = re.compile(r"\b[a-z][a-z'-]{3,}\b", re.IGNORECASE)
+WEAK_URL_PATTERNS = (
+    "youtube.com", "youtu.be", "medium.com", "linkedin.com",
+    "blogspot.com", "wordpress.com", "pinterest.com", "facebook.com",
+    "instagram.com", "tiktok.com", "twitter.com", "x.com",
+    "/events/", "eventbrite.com", "quora.com", "reddit.com",
+)
+RECOGNIZED_SECONDARY_DOMAINS = (
+    "mordorintelligence.com",
+    "insidehighered.com",
+)
+REPUTABLE_DOMAINS = (
+    "nature.com", "sciencedirect.com", "springer.com", "wiley.com",
+    "tandfonline.com", "sagepub.com", "ieee.org", "acm.org",
+    "arxiv.org", "pubmed.ncbi.nlm.nih.gov", "openalex.org",
+    "doi.org", "osti.gov", "energy.gov",
+)
+STOPWORDS = {
+    "about", "after", "also", "and", "are", "because", "been", "before",
+    "being", "between", "but", "can", "could", "does", "during", "each",
+    "for", "from", "had", "has", "have", "here", "into", "its", "more",
+    "most", "not", "our", "over", "same", "should", "some", "such", "than",
+    "that", "the", "their", "then", "there", "these", "they", "this",
+    "those", "through", "under", "was", "were", "what", "when", "where",
+    "which", "while", "who", "will", "with", "would",
+}
+
+# Proposal framing: language-level only, never subject vocabulary.
+_PROPOSAL_FRAMING_RE = re.compile(
+    r"\b(?:could|would|should|might|may)\b"
+    r"|\b(?:consider|propose|proposed|suggest|suggested|recommend|recommended)\b"
+    r"|\b(?:a|one|another)\s+(?:possible|feasible|candidate|potential|practical|viable)\b"
+    r"|\b(?:possible|feasible|candidate|potential|viable|practical)\s+"
+    r"(?:project|projects|study|studies|approach|approaches|direction|directions|"
+    r"experiment|experiments|design|designs|trial|trials|option|options)\b"
+    r"|\b(?:project|study|experiment|trial|pilot)\s+(?:idea|ideas|design|designs)\b"
+    r"|\bworth\s+(?:testing|exploring|investigating|piloting)\b"
+    r"|\b(?:design|build|develop|construct|implement|run|conduct|pilot|trial|draft|"
+    r"devise|formulate|outline|prototype|create|assemble|simulate|benchmark)\s+"
+    r"(?:a|an|the|model)\b",
+    re.IGNORECASE,
+)
+
+# Empirical-assertion veto. Bare nouns "study/survey/report" are deliberately NOT
+# vetoed: "a feasible study would randomise..." is a design, not an attribution.
+_EMPIRICAL_ASSERTION_RE = re.compile(
+    r"\d"
+    r"|\b(?:according to|as reported|reported that|found that|showed that|"
+    r"shows that|show that|demonstrates that|demonstrated that|proves|proven|"
+    r"confirmed that|confirms that|research finds|data show|evidence shows|"
+    r"has been shown|is established|outperforms all)\b"
+    r"|\b(?:latest|currently|this year|last year|state of the art)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_proposal_statement(statement: str) -> bool:
+    """
+    A reasoned proposal is a forward-looking suggestion, not a factual finding.
+    It may not carry unsourced numbers, dates, recency claims or study
+    attributions; those must be cited and audited as source_supported.
+    Fail-closed: returning False makes the auditor treat it as unsupported.
+    """
+    text = CITATION_RE.sub("", str(statement or "")).strip()
+    if not text:
+        return False
+    if _EMPIRICAL_ASSERTION_RE.search(text):
+        return False
+    return bool(_PROPOSAL_FRAMING_RE.search(text))
+
+
+def _as_dict(value: Any) -> dict:
+    if isinstance(value, dict):
+        return value
+    if hasattr(value, "model_dump"):
+        return value.model_dump()
+    if hasattr(value, "dict"):
+        return value.dict()
+    return {}
+
+
+def _as_list(value: Any) -> list:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return value
+    if isinstance(value, (tuple, set)):
+        return list(value)
+    return [value]
+
+
+def _text(value: Any, limit: int = 10000) -> str:
+    if not isinstance(value, str):
+        return ""
+    return " ".join(value.split())[:limit]
+
+
+def _normalize_id(value: Any) -> str:
+    normalized = str(value or "").strip().upper()
+    return normalized if re.fullmatch(r"(?:E|M)\d+", normalized) else ""
+
+
+def _evidence_id(item: dict, index: int) -> str:
+    raw_id = (
+        item.get("id")
+        or item.get("evidence_id")
+        or item.get("source_id")
+        or item.get("reference_id")
+    )
+    return _normalize_id(raw_id) or f"E{index + 1}"
+
+
+def _source_host(url: str) -> str:
+    return (urlparse(str(url or "")).hostname or "").lower().removeprefix("www.")
+
+
+def _host_matches(host: str, domain: str) -> bool:
+    return host == domain or host.endswith(f".{domain}")
+
+
+def classify_tier(item: dict) -> str:
+    """Classify source provenance without blocking unclassified citations."""
+    if not isinstance(item, dict):
+        return "unknown"
+
+    url = str(item.get("url") or "").lower()
+    host = _source_host(url)
+    source_type = str(item.get("source_type") or "").lower()
+
+    if any(pattern in url for pattern in WEAK_URL_PATTERNS):
+        return "weak"
+
+    if source_type == "scholarly":
+        provenance = (
+            item.get("venue")
+            or item.get("doi")
+            or item.get("institution")
+            or item.get("oa_status")
+            or item.get("subfield")
+            or item.get("field")
+            or "doi.org" in url
+        )
+        return "primary" if provenance else "unknown"
+
+    if host.endswith(".gov") or host.endswith(".edu") or host.endswith(".ac.uk"):
+        return "secondary"
+
+    if any(_host_matches(host, domain) for domain in REPUTABLE_DOMAINS):
+        return "secondary"
+
+    if any(
+        _host_matches(host, domain)
+        for domain in RECOGNIZED_SECONDARY_DOMAINS
+    ):
+        return "secondary"
+
+    if source_type == "web" and any(
+        keyword in url
+        for keyword in (
+            "mag.com", "news.com", "reportonline", "railwaygazette",
+            "lanews",
+        )
+    ):
+        return "secondary"
+
+    return "unknown"
+
+
+def select_judged_evidence(
+    evidence: list[dict],
+    judge_results: dict,
+) -> tuple[list[dict], list[str], str | None]:
+    """Return only judge-accepted evidence; fail closed on invalid IDs."""
+    if not isinstance(judge_results, dict) or judge_results.get("invalid"):
+        return [], [], "invalid_judge_result"
+
+    accepted_values = judge_results.get("accepted_evidence_ids", [])
+    rejected_values = judge_results.get("rejected_evidence_ids", [])
+    invalid_ids = []
+
+    def collect_ids(values):
+        collected = set()
+        if not isinstance(values, list):
+            return collected
+        for value in values:
+            raw_value = str(value or "").strip().upper()
+            if not raw_value:
+                continue
+            normalized = _normalize_id(raw_value)
+            if normalized:
+                collected.add(normalized)
+            else:
+                invalid_ids.append(raw_value)
+        return collected
+
+    accepted_ids = collect_ids(accepted_values)
+    rejected_ids = collect_ids(rejected_values)
+    if invalid_ids:
+        return [], sorted(set(invalid_ids)), "invalid_evidence_ids"
+
+    evidence_by_id = {
+        _evidence_id(_as_dict(item), index): item
+        for index, item in enumerate(evidence)
+        if _as_dict(item)
+    }
+    unknown_ids = sorted((accepted_ids | rejected_ids) - set(evidence_by_id))
+    if unknown_ids:
+        return [], unknown_ids, "unknown_evidence_ids"
+    if not accepted_ids and not rejected_ids:
+        return [], [], "no_acceptance_decision"
+
+    accepted_ids -= rejected_ids
+    return [
+        item for index, item in enumerate(evidence)
+        if _evidence_id(_as_dict(item), index) in accepted_ids
+    ], [], None
+
+
+def _tokens(value: str) -> set[str]:
+    return {
+        token.lower()
+        for token in TOKEN_RE.findall(str(value or ""))
+        if token.lower() not in STOPWORDS
+    }
+
+
+def _source_records(evidence: list) -> list[dict]:
+    records = []
+    seen_ids = set()
+
+    for index, raw_item in enumerate(_as_list(evidence)[:MAX_EVIDENCE_ITEMS]):
+        item = _as_dict(raw_item)
+        source_id = _evidence_id(item, index)
+        if not item or source_id in seen_ids:
+            continue
+
+        content = _text(
+            item.get("full_text")
+            or item.get("content")
+            or item.get("text")
+            or item.get("abstract")
+            or item.get("snippet")
+            or item.get("summary")
+            or item.get("description"),
+            MAX_EVIDENCE_CHARS,
+        )
+        if not content:
+            continue
+
+        seen_ids.add(source_id)
+        url = _text(
+            item.get("url")
+            or item.get("link")
+            or item.get("source_url")
+            or item.get("doi_url"),
+            2000,
+        )
+        source_type = _text(
+            item.get("source_type") or item.get("type") or "unknown",
+            100,
+        ).lower()
+        normalized = {**item, "url": url, "source_type": source_type}
+        records.append({
+            "id": source_id,
+            "title": _text(
+                item.get("title")
+                or item.get("name")
+                or item.get("document_title")
+                or "Untitled source",
+                500,
+            ),
+            "url": url,
+            "content": content,
+            "authors": item.get("authors") or item.get("author"),
+            "source_type": source_type,
+            "published_date": (
+                item.get("published_date")
+                or item.get("publication_date")
+                or item.get("published")
+                or item.get("date")
+            ),
+            "venue": item.get("venue") or item.get("journal") or item.get("publisher"),
+            "tier": classify_tier(normalized),
+        })
+
+    return records
+
+
+def _verified_claims(verification_results: Any, sources: list[dict]) -> list[dict]:
+    data = _as_dict(verification_results)
+    source_by_id = {source["id"]: source for source in sources}
+    claims = []
+
+    for raw_claim in _as_list(data.get("verified_claims")):
+        claim_data = _as_dict(raw_claim)
+        claim_text = _text(claim_data.get("claim") or claim_data.get("text"), 800)
+        if not claim_text:
+            continue
+
+        raw_ids = (
+            claim_data.get("supporting_evidence_ids")
+            or claim_data.get("supporting_ids")
+            or []
+        )
+        supporting_ids = [
+            _normalize_id(value.get("id") or value.get("evidence_id"))
+            if isinstance(value, dict)
+            else _normalize_id(value)
+            for value in _as_list(raw_ids)
+        ]
+        grounded_ids = [
+            source_id
+            for source_id in dict.fromkeys(supporting_ids)
+            if source_id in source_by_id
+        ]
+
+        if grounded_ids:
+            claims.append({
+                "claim": claim_text,
+                "supporting_evidence_ids": grounded_ids,
+                "confidence": _text(claim_data.get("confidence") or "moderate", 30),
+            })
+
+    return claims
+
+
+def _known_gaps(*agent_outputs: Any) -> list[str]:
+    gaps = []
+    for output in agent_outputs:
+        data = _as_dict(output)
+        for key in (
+            "missing_dimensions",
+            "missing_information",
+            "research_gaps",
+            "limitations",
+            "insufficient_evidence_claims",
+            "unresolved_conflicts",
+        ):
+            for value in _as_list(data.get(key)):
+                if isinstance(value, dict):
+                    value = value.get("claim") or value.get("description") or value.get("text")
+                text = _text(value, 500)
+                if text and text not in gaps:
+                    gaps.append(text)
+    return gaps[:12]
+
+
+def _report_targets(research_context: dict, claims_count: int = 0) -> dict[str, int]:
+    """
+    Breadth follows the question's dimensions; evidence availability modulates
+    depth. Dimension count is not capped by the number of verified claims, so
+    sparse verification does not force a shallow report.
+    """
+    plan = research_context.get("research_plan", {})
+    dimension_count = max(1, len(plan.get("research_dimensions") or []))
+    return {
+        "paragraphs": max(3, min(6, dimension_count + 2)),
+        "words": max(300, min(800, dimension_count * 100)),
+        "insights": max(8, min(MAX_INSIGHTS, dimension_count * 5)),
+    }
+
+
+def _report_context(
+    research_results: Any,
+    analysis: dict,
+    critic_results: Any,
+    trend_results: Any,
+    verification_results: Any,
+    judge_results: Any,
+) -> dict:
+    def selected_fields(value: Any, keys: tuple[str, ...]) -> dict:
+        data = _as_dict(value)
+        return {key: data[key] for key in keys if data.get(key) not in (None, "", [])}
+
+    return {
+        "research_plan": selected_fields(
+            analysis,
+            (
+                "domain", "intent", "complexity", "research_focus",
+                "expected_answer_type", "research_dimensions",
+                "scope_constraints", "suggested_sections", "subject_terms",
+                "search_queries", "scholarly_search_queries", "needs_latest",
+            ),
+        ),
+        "collection": selected_fields(
+            research_results,
+            (
+                "intent", "selected_agents", "evidence_count",
+                "retrieval_metrics", "coverage_follow_up",
+                "resolved_use_web", "resolved_use_documents",
+            ),
+        ),
+        "critical_review": selected_fields(
+            critic_results,
+            (
+                "overall_assessment", "evidence_strength", "weaknesses",
+                "missing_dimensions", "missing_information",
+                "unsupported_claims", "recommendations",
+                "follow_up_search_queries", "coverage_follow_up",
+                "needs_more_research",
+            ),
+        ),
+        "developments": selected_fields(
+            trend_results,
+            (
+                "trends", "emerging_patterns", "future_directions",
+                "research_gaps", "overall_assessment",
+            ),
+        ),
+        "verification": selected_fields(
+            verification_results,
+            (
+                "overall_assessment", "verified_claims", "contradicted_claims",
+                "insufficient_evidence_claims", "requires_judge",
+            ),
+        ),
+        "conflict_review": selected_fields(
+            judge_results,
+            (
+                "conflict_decisions", "preferred_evidence",
+                "unresolved_conflicts", "reasoning", "confidence",
+                "accepted_evidence_ids", "rejected_evidence_ids",
+            ),
+        ),
+    }
+
+
+def _fallback_claims(sources: list[dict]) -> list[dict]:
+    """Create conservative report anchors directly from retrieved passages."""
+    claims = []
+    for source in sources:
+        sentences = [
+            _text(sentence, 800)
+            for sentence in re.split(r"(?<=[.!?])\s+", source["content"])
+        ]
+        for sentence in sentences:
+            if len(_tokens(sentence)) < 4:
+                continue
+            claims.append({
+                "claim": sentence,
+                "supporting_evidence_ids": [source["id"]],
+                "confidence": "source_passage",
+            })
+            if len(claims) >= MAX_INSIGHTS:
+                return claims
+    return claims
+
+
+def _build_report_prompt(
+    query: str,
+    domain: str,
+    sources: list[dict],
+    claims: list[dict],
+    gaps: list[str],
+    research_context: dict,
+    missing_dimensions: list[str],
+) -> str:
+    targets = _report_targets(research_context, len(claims))
+    paragraph_description = (
+        f"approximately {targets['paragraphs']} substantial, connected paragraphs"
+    )
+
+    # Surface critic gaps as first-class instructions
+    gap_instructions = ""
+    if missing_dimensions:
+        gap_lines = "\n".join(f"- {dim}" for dim in missing_dimensions)
+        gap_instructions = f"""
+UNCOVERED RESEARCH DIMENSIONS (address these using available evidence or stable background):
+{gap_lines}
+"""
+
+    # Explicit instruction for project ideas/recommendations if requested
+    project_idea_instruction = ""
+    query_lower = query.lower()
+    if any(kw in query_lower for kw in ["project idea", "project ideas", "recommendation", "recommendations", "future direction", "propose", "suggest"]):
+        project_idea_instruction = """
+- CRITICAL REQUEST DETECTED: The user explicitly asked for "project ideas" or recommendations. You MUST include a dedicated subsection or distinct bullet points detailing 3-5 concrete, actionable project ideas. Each idea must have a brief title, a 1-2 sentence description of the concept, and a note on its feasibility or required resources based on the research.
+"""
+
+    source_blocks = []
+    for source in sources:
+        metadata = [
+            f"Published: {source['published_date']}"
+            if source.get("published_date") else "",
+            f"Authors: {_text(source['authors'], 500)}"
+            if source.get("authors") else "",
+            f"Publication: {_text(source['venue'], 300)}"
+            if source.get("venue") else "",
+        ]
+        metadata = "; ".join(value for value in metadata if value)
+        source_blocks.append(
+            f"[{source['id']}] {source['title']}\n"
+            f"Source type: {source['source_type']}; quality: {source['tier']}\n"
+            f"{metadata + chr(10) if metadata else ''}"
+            f"URL: {source['url'] or 'not supplied'}\n"
+            f"Passage:\n{source['content']}"
+        )
+    claim_lines = [
+        f"- {claim['claim']} "
+        f"(supported by relevant source passage: {', '.join(claim['supporting_evidence_ids'])})"
+        for claim in claims
+    ]
+    return f"""
+You are ResearchMind AI's report writer. Produce a clear, substantial
+research explanation for a reader who asked the question below.
+
+WRITING QUALITY RULES (ABSOLUTE HIGHEST PRIORITY — OVERRIDE ALL OTHER INSTRUCTIONS):
+- Write naturally and directly. NEVER begin any sentence or paragraph with
+  "For context," "It is important to note," "In today's world," "Furthermore,"
+  "Moreover," "Additionally," "It should be noted," or any similar filler phrase.
+  If you catch yourself writing one of these, DELETE IT and rewrite the sentence.
+- Each sentence MUST advance the reader's understanding with new information.
+- Vary sentence structure and openings organically. No rigid templates.
+- Each paragraph MUST introduce a genuinely new perspective or piece of information.
+  Never restate the same idea in different words.
+- Prefer concrete, specific explanations over abstract generalizations.
+- Adapt tone and depth to the specific question and domain.
+{gap_instructions}
+RESEARCH QUESTION:
+{query}
+
+DOMAIN:
+{domain}
+
+KNOWN EVIDENCE GAPS:
+{json.dumps(gaps, ensure_ascii=False)}
+
+SOURCE-ANCHORED FINDINGS (verification status is a supporting signal):
+{chr(10).join(claim_lines) or "No verifier-approved claims were supplied. Relevant retrieved source passages may still support useful findings."}
+
+RELEVANT RETRIEVED SOURCE PASSAGES:
+{chr(10).join(source_blocks)}
+
+RESEARCH CONTEXT:
+{json.dumps(research_context, ensure_ascii=False, default=str)}
+
+WRITE EXACTLY THESE FOUR USER-FACING SECTIONS:
+
+1. Clear Explanation
+- Directly answer the question first, then explain the relevant concepts,
+  mechanisms, relationships, and developments in a logical sequence.
+- Write {paragraph_description}, aiming for at least
+  {targets["words"]} meaningful words when useful context and source detail
+  support that depth. Use fewer rather than padding when they do not.
+- Address each distinct part of a multi-part question. Do not substitute
+  a different framing for the answer type the question explicitly requests.
+{project_idea_instruction}
+- Cover each question-specific research dimension in the supplied research
+  plan. Respect explicit scope constraints; do not broaden the population,
+  geography, period, or context. If a material dimension remains unsupported,
+  explain that gap rather than silently dropping it.
+- Use the retrieval coverage recorded in RESEARCH CONTEXT to distinguish
+  dimensions with retrieved support from searches that returned no usable
+  sources. A planned query alone is not evidence that a dimension was covered.
+- For questions about a specific period, separate developments explicitly
+  reported for that period from older background or general trends. If the
+  retrieved sources do not establish period-specific changes, say so directly
+  rather than presenting broad trends as dated developments.
+- Use relevant, well-established background knowledge to explain concepts
+  and mechanisms alongside collected findings. Cite retrieved support where
+  it applies; leave stable general explanation uncited. Distinguish their
+  provenance through attribution and citation placement, not repeated labels.
+- Synthesize all relevant retrieved source passages and agent analysis.
+  Verification results help calibrate confidence and identify contested
+  points; they are not the exclusive source of report content. A relevant
+  source-backed finding does not need to have been separately formalized as
+  a verified claim before it can be included.
+- Use publication dates and the query's time scope to assess freshness. For
+  time-sensitive questions, distinguish current findings from older context;
+  for durable concepts, do not discard useful older scholarship solely
+  because it is not recent.
+- Organize the explanation around the question's actual dimensions and the
+  relationships between them. Choose a progression that fits this topic
+  rather than assigning every report the same paragraph template.
+- Vary sentence openings naturally. Avoid repeated lead-ins, generic filler,
+  and restating one idea in several forms; each paragraph should advance the
+  reader's understanding.
+- Cite each source-supported factual statement with the exact source ID,
+  such as [E1]. Never use a citation to imply that a source supports
+  general background it does not discuss. Provide at least 4-5 paragraphs without repeating the same idea.
+
+2. Key Insights
+- Aim for {targets["insights"]} distinct, concise bullet-point insights when relevant
+  evidence and well-established context support that many; use fewer rather
+  than inventing or repeating points. Blend relevant background information 
+  with source-supported findings if less evidence is present.
+- If the user's query asks for "project ideas", "recommendations", or "future directions", 
+  you MUST explicitly list 3-5 concrete, actionable project ideas as distinct insights. 
+  Each idea must include a brief title, a description, and a feasibility note.
+- Make each insight add a distinct mechanism, comparison, development,
+  limitation, or implication; do not simply paraphrase the definition or
+  repeat a point already made in the explanation.
+- Highlight separate mechanisms, comparisons, developments, implications,
+  applications, and evidence patterns where relevant to the question.
+- Cite source-supported claims with the exact source IDs. Stable general
+  background may be uncited; do not imply a source supports context that it
+  does not discuss.
+- Keep each insight informative and readable as a standalone bullet. It may
+  use a second sentence when needed to explain why the finding matters.
+
+3. Conclusion
+- Write one substantial paragraph that directly answers the question,
+  synthesizes the most important findings, and explains their implications.
+- CRITICAL: Do NOT copy, paraphrase, or repeat sentences from the Explanation or Key Insights. The conclusion must be freshly synthesized.
+- State clearly which parts remain uncertain or unsupported, with citations
+  where a source supports the limitation.
+- Include only substantive research uncertainty, scope limits, or unresolved
+  findings. Do not describe citation checks, removed text, agent execution,
+  or report-generation steps in the conclusion or uncertainties.
+
+4. References
+- The application creates references from cited sources. Do not write
+  a References section in the JSON.
+
+EVIDENCE RULES:
+- Support research-specific factual findings with relevant retrieved source
+  passages and citations. Verification results are a confidence signal, not
+  a gate that excludes otherwise relevant source material. Respect explicit
+  Judge rejections, but do not require Judge-approved IDs as a prerequisite
+  for using relevant retrieved sources. Stable general knowledge may explain
+  concepts and mechanisms, but distinguish it from retrieved findings.
+- Prefer claims supported by more than one source. Attribute uncertain,
+  vendor, or single-source statements cautiously.
+- Use the research context, relevant source passages, useful background,
+  and every available agent result together. Agent assessments and trend
+  analyses are research context, not independent source citations. Describe
+  source disagreements when present; do not silently present unresolved
+  conflicts as settled.
+- Do not invent statistics, dates, source details, or evidence IDs. Do not
+  add current, quantitative, legal, medical, or other consequential claims
+  from general knowledge without source support.
+- Citations must refer to the supplied source IDs and support the sentence.
+- Do not repeat the same sentence in multiple sections.
+- Do not include confidence scores, agent notes, methodology, or validation
+  diagnostics in the user-facing sections.
+- "uncertainties" must contain only genuine limitations of the research
+  findings or available source scope, never internal quality-control messages.
+
+Return ONLY valid JSON with exactly these keys:
+{{
+  "title": "Specific report title",
+  "explanation": ["Developed paragraphs with citations where supported."],
+  "key_points": ["Distinct cited insight."],
+  "conclusion": "One substantial, cited concluding paragraph.",
+  "uncertainties": ["Important evidence limitation, if any."]
+}}
+""".strip()
+
+def request_report_json(prompt: str) -> dict:
+    provider = str(getattr(settings, "llm_provider", "")).lower()
+    if provider == "groq":
+        model = "llama-3.3-70b-versatile"
+    elif provider == "openrouter":
+        model = "meta-llama/llama-3.1-8b-instruct"
+    else:
+        model = str(getattr(settings, "llm_model", ""))
+
+    last_error = None
+    for attempt in range(2):
+        request: dict[str, Any] = {
+            "model": model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Synthesize research context and evidence responsibly. Return JSON only.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": 0.25,
+            "max_tokens": MAX_REPORT_TOKENS,
+        }
+        if attempt == 0:
+            request["response_format"] = {"type": "json_object"}
+        response = create_chat_completion(
+            **request,
+        )
+        content = response.choices[0].message.content
+        try:
+            result = json.loads(content or "")
+        except (json.JSONDecodeError, TypeError) as exc:
+            last_error = exc
+            logger.warning("Report model returned invalid JSON on attempt %s.", attempt + 1)
+            continue
+        if isinstance(result, dict):
+            return result
+        last_error = ValueError("Report model response was not a JSON object.")
+
+    raise ValueError("Report model failed to return valid JSON.") from last_error
+
+
+def _citations(text: str) -> list[str]:
+    bracket_groups = re.findall(r"\[([^\]]+)\]", str(text or ""))
+    citations = []
+    for group in bracket_groups:
+        ids = re.findall(r"(?:E|M)\d+", group, re.IGNORECASE)
+        citations.extend([cid.upper() for cid in ids])
+    return list(dict.fromkeys(citations))
+
+
+def _valid_citations(text: str, source_ids: set[str]) -> str:
+    def normalize_brackets(match):
+        inner = match.group(1)
+        ids = re.findall(r"(?:E|M)\d+", inner, re.IGNORECASE)
+        valid_ids = [cid.upper() for cid in ids if cid.upper() in source_ids]
+        if valid_ids:
+            return " " + " ".join(f"[{cid}]" for cid in valid_ids) + " "
+        return " "
+    cleaned = re.sub(r"\[([^\]]*(?:E|M)\d+[^\]]*)\]", normalize_brackets, str(text or ""), flags=re.IGNORECASE)
+    def keep_known(match):
+        citation_id = f"{match.group(1)}{match.group(2)}".upper()
+        return match.group(0) if citation_id in source_ids else ""
+    cleaned = re.sub(r"\[(E|M)(\d+)\]", keep_known, cleaned, flags=re.IGNORECASE)
+    return re.sub(r'\s+', ' ', cleaned).strip()
+
+
+def _split_report_statements(text: str) -> list[str]:
+    statements = re.split(
+        r"(?<=[.!?])\s+(?=[A-Z0-9\"'])",
+        str(text or "").strip(),
+    )
+    return [statement.strip() for statement in statements if statement.strip()]
+
+
+def _is_stable_background_statement(statement: str) -> bool:
+    text = CITATION_RE.sub("", str(statement or ""))
+    if re.search(
+        r"\b(?:19|20)\d{2}\b|\b\d+(?:[.,]\d+)*(?:\s?%|\s?(?:million|billion|thousand))?\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    if re.search(
+        r"\b(?:latest|recent|currently|current|today|this year|last year|"
+        r"according to|study|survey|report|research finds|data show)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    return True
+
+
+def _clean_statement_text(statement: str) -> str:
+    return re.sub(
+        r"\s+([,.;!?])",
+        r"\1",
+        re.sub(r"\s+", " ", CITATION_RE.sub("", statement)),
+    ).strip()
+
+
+def _attach_citations(statement: str, source_ids: list[str]) -> str:
+    text = _clean_statement_text(statement)
+    citations = " ".join(f"[{source_id}]" for source_id in source_ids)
+    punctuation = re.search(r"([.!?]+[\"']?)$", text)
+    if punctuation:
+        return (
+            f"{text[:punctuation.start()].rstrip()} "
+            f"{citations}{punctuation.group(1)}"
+        )
+    return f"{text} {citations}".strip()
+
+
+def _request_citation_support_decisions(
+    statements: list[dict],
+    sources: list[dict],
+) -> tuple[dict[int, dict], str]:
+    source_context = [
+        {
+            "id": source["id"],
+            "title": source["title"],
+            "url": source["url"],
+            "source_type": source["source_type"],
+            "published_date": source["published_date"],
+            "passage": source["content"],
+        }
+        for source in sources
+    ]
+    prompt = f"""
+Classify every statement against the supplied source passages. A source
+supports a statement only when its passage directly supports the complete
+statement within the source's actual population, geography, time period, and
+other stated scope. Topic similarity is not support. You may attach a
+supplied source ID to an uncited statement only when it directly supports
+that statement. Never use an ID absent from SOURCES.
+
+Use "source_supported" when at least one source passage directly supports the
+statement. Use "background_context" for general explanations, established
+concepts, or contextual information that doesn't require specific source
+support. Use "reasoned_proposal" for forward-looking suggestions, project
+ideas, or recommendations that are logical extensions of the research but
+don't require explicit source support. Use "unsupported" only for factual
+claims that contradict the sources or make specific assertions without
+any basis.
+
+STATEMENTS:
+{json.dumps(statements, ensure_ascii=False)}
+
+SOURCES:
+{json.dumps(source_context, ensure_ascii=False)}
+
+Return ONLY JSON with this shape:
+{{
+  "decisions": [
+    {{
+      "statement_index": 0,
+      "classification": "source_supported",
+      "supported_source_ids": ["E1"]
+    }}
+  ]
+}}
+Include a decision for every statement. Use an empty supported_source_ids
+array for background_context, reasoned_proposal, and unsupported statements.
+""".strip()
+    request = {
+        "model": settings.llm_model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict citation-support auditor. "
+                    "Check statements against the supplied passages and "
+                    "return JSON only."
+                ),
+            },
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0,
+        "max_tokens": MAX_CITATION_AUDIT_TOKENS,
+        "response_format": {"type": "json_object"},
+    }
+    try:
+        response = create_chat_completion(**request)
+        if not response.choices:
+            logger.warning("Citation support audit returned no choices.")
+            return {}, "failed"
+        content = str(response.choices[0].message.content or "").strip()
+        content = re.sub(
+            r"^\s*```(?:json)?\s*|\s*```\s*$",
+            "",
+            content,
+            flags=re.IGNORECASE,
+        )
+        data = json.loads(content)
+        decisions = data.get("decisions") if isinstance(data, dict) else None
+        if not isinstance(decisions, list):
+            logger.warning("Citation support audit returned an invalid schema.")
+            return {}, "failed"
+
+        source_ids = {source["id"] for source in sources}
+        expected_indexes = {
+            statement["statement_index"]
+            for statement in statements
+        }
+        approved = {}
+        invalid_indexes = set()
+        seen_indexes = set()
+        for decision in decisions:
+            if not isinstance(decision, dict):
+                continue
+            index = decision.get("statement_index")
+            if (
+                not isinstance(index, int)
+                or isinstance(index, bool)
+                or index not in expected_indexes
+            ):
+                if isinstance(index, int) and not isinstance(index, bool):
+                    invalid_indexes.add(index)
+                continue
+            if index in seen_indexes:
+                invalid_indexes.add(index)
+                approved.pop(index, None)
+                continue
+            seen_indexes.add(index)
+            classification = decision.get("classification")
+            if classification not in {
+                "source_supported",
+                "background_context",
+                "reasoned_proposal",
+                "unsupported",
+            }:
+                invalid_indexes.add(index)
+                continue
+            supported_ids = decision.get("supported_source_ids")
+            if not isinstance(supported_ids, list):
+                invalid_indexes.add(index)
+                continue
+            normalized_ids = sorted(
+                {
+                    _normalize_id(source_id)
+                    for source_id in supported_ids
+                    if _normalize_id(source_id) in source_ids
+                }
+            )
+            if classification == "source_supported" and not normalized_ids:
+                classification = "unsupported"
+            approved[index] = {
+                "classification": classification,
+                "supported_source_ids": (
+                    normalized_ids
+                    if classification == "source_supported"
+                    else []
+                ),
+            }
+
+        for index in invalid_indexes:
+            approved.pop(index, None)
+        status = (
+            "completed"
+            if set(approved) == expected_indexes
+            else "partial"
+        )
+        return approved, status
+    except (json.JSONDecodeError, TypeError, AttributeError) as exc:
+        logger.warning("Citation support audit response was invalid: %s", exc)
+        return {}, "failed"
+    except Exception as exc:
+        logger.warning("Citation support audit failed: %s", exc)
+        return {}, "failed"
+
+
+def _audit_report_citations(
+    explanation: list[str],
+    key_points: list[str],
+    conclusion: str,
+    uncertainties: list[str],
+    sources: list[dict],
+) -> dict:
+    fields = {
+        "explanation": list(explanation),
+        "key_points": list(key_points),
+        "conclusion": [conclusion] if conclusion else [],
+        "uncertainties": list(uncertainties),
+    }
+    rendered = {name: [[] for _ in values] for name, values in fields.items()}
+    audit_statements = []
+
+    for field, values in fields.items():
+        for value_index, value in enumerate(values):
+            for statement in _split_report_statements(value):
+                audit_index = len(audit_statements)
+                rendered[field][value_index].append((audit_index, None))
+                audit_statements.append({
+                    "statement_index": audit_index,
+                    "field": field,
+                    "statement": statement,
+                    "citation_ids": _citations(statement),
+                    "location": value_index,
+                })
+
+    approved = {}
+    if not audit_statements:
+        audit_status = "not_required"
+    else:
+        approved, audit_status = _request_citation_support_decisions(
+            audit_statements,
+            sources,
+        )
+
+    removed = 0
+    removed_statements = []
+    source_ids = {source["id"] for source in sources}
+
+    def render_statements(field: str, value_index: int) -> list[str]:
+        nonlocal removed
+        values = []
+        for audit_index, _ in rendered[field][value_index]:
+            item = audit_statements[audit_index]
+            decision = approved.get(audit_index)
+            
+            # If no audit decision, keep uncited general statements
+            if decision is None:
+                if not item["citation_ids"]:
+                    # Keep uncited statements - they're general knowledge or synthesis
+                    values.append(_clean_statement_text(item["statement"]))
+                else:
+                    # Has citations but no decision - validate them
+                    valid_ids = [cid for cid in item["citation_ids"] if cid in source_ids]
+                    if valid_ids:
+                        values.append(_attach_citations(item["statement"], valid_ids))
+                    else:
+                        removed += 1
+                        removed_statements.append({
+                            "field": item["field"],
+                            "statement": item["statement"],
+                        })
+                continue
+
+            classification = decision["classification"]
+            
+            if classification == "source_supported":
+                supported_ids = decision["supported_source_ids"]
+                if not supported_ids:
+                    removed += 1
+                    removed_statements.append({
+                        "field": item["field"],
+                        "statement": item["statement"],
+                    })
+                    continue
+                values.append(
+                    _attach_citations(item["statement"], supported_ids)
+                )
+            elif classification == "background_context":
+                # Keep background knowledge - don't require it to be "stable"
+                if not item["citation_ids"]:
+                    values.append(_clean_statement_text(item["statement"]))
+                else:
+                    # Has citations - validate them
+                    valid_ids = [cid for cid in item["citation_ids"] if cid in source_ids]
+                    if valid_ids:
+                        values.append(_attach_citations(item["statement"], valid_ids))
+                    else:
+                        # Citations were invalid, keep the text without them
+                        values.append(_clean_statement_text(item["statement"]))
+            elif classification == "reasoned_proposal":
+                # Forward-looking suggestions that don't require source support
+                values.append(_clean_statement_text(item["statement"]))
+            else:
+                # "unsupported" or unknown classification
+                # Only delete if it has citations that failed validation
+                if not item["citation_ids"]:
+                    # Uncited - keep as general knowledge/synthesis/proposal
+                    values.append(_clean_statement_text(item["statement"]))
+                else:
+                    # Has citations but unsupported - check if it's a valid proposal
+                    if _is_proposal_statement(item["statement"]):
+                        values.append(_clean_statement_text(item["statement"]))
+                    else:
+                        removed += 1
+                        removed_statements.append({
+                            "field": item["field"],
+                            "statement": item["statement"],
+                        })
+        return values
+
+    def render_field(field: str) -> list[str]:
+        values = []
+        for value_index in range(len(rendered[field])):
+            statements = render_statements(field, value_index)
+            text = " ".join(statements).strip()
+            if text:
+                values.append(text)
+        return values
+
+    return {
+        "explanation": render_field("explanation"),
+        "key_points": render_field("key_points"),
+        "conclusion": " ".join(
+            render_statements("conclusion", 0)
+        ).strip() if rendered["conclusion"] else "",
+        "uncertainties": render_field("uncertainties"),
+        "citation_support_status": audit_status,
+        "unsupported_statement_count": removed,
+        "unsupported_statements": removed_statements,
+    }
+
+
+def _paragraphs(value: Any) -> list[str]:
+    if isinstance(value, list):
+        raw = [_text(item, 6000) for item in value]
+    else:
+        raw = re.split(r"\n\s*\n", str(value or ""))
+        raw = [_text(item, 6000) for item in raw]
+    return [item for item in raw if item][:5]
+
+
+def _word_count(value: str) -> int:
+    return len(re.findall(r"\b[\w'-]+\b", str(value or "")))
+
+
+def _needs_report_expansion(
+    explanation: list[str],
+    key_points: list[str],
+    sources: list[dict],
+    targets: dict[str, int],
+    research_dimensions: list[str] | None = None,
+) -> bool:
+    """Gate expansion on uncovered dimensions ONLY, not paragraph count."""
+    missing_dimensions = _uncovered_research_dimensions(
+        research_dimensions or [],
+        explanation,
+        key_points,
+    )
+    return bool(sources) and bool(missing_dimensions)
+
+
+def _coverage_tokens(value: str) -> set[str]:
+    return {
+        token
+        for token in re.findall(r"\b[a-z0-9]+\b", str(value or "").casefold())
+        if token not in STOPWORDS
+    }
+
+
+def _uncovered_research_dimensions(
+    dimensions: list[str],
+    explanation: list[str],
+    key_points: list[str],
+) -> list[str]:
+    report_tokens = _coverage_tokens(" ".join([*explanation, *key_points]))
+    gaps = []
+    for dimension in dimensions:
+        dimension = _text(dimension, 240)
+        terms = _coverage_tokens(dimension)
+        if not terms:
+            continue
+        if len(terms & report_tokens) / len(terms) < 0.5:
+            gaps.append(dimension)
+    return gaps
+
+
+def _text_overlap(left: str, right: str) -> float:
+    left_tokens = _tokens(CITATION_RE.sub("", str(left or "")))
+    right_tokens = _tokens(CITATION_RE.sub("", str(right or "")))
+    if min(len(left_tokens), len(right_tokens)) < 5:
+        return 0.0
+    return len(left_tokens & right_tokens) / min(
+        len(left_tokens),
+        len(right_tokens),
+    )
+
+
+def _is_redundant_text(
+    candidate: str,
+    existing: list[str],
+    threshold: float = 0.88,
+) -> bool:
+    return any(
+        _text_overlap(candidate, previous) >= threshold
+        for previous in existing
+    )
+
+
+def _deduplicate_paragraphs(values: list[str]) -> list[str]:
+    result = []
+    for value in values:
+        if not _is_redundant_text(value, result, threshold=0.92):
+            result.append(value)
+    return result
+
+
+def _report_quality_score(
+    explanation: list[str],
+    key_points: list[str],
+    research_dimensions: list[str],
+) -> tuple[int, int]:
+    covered_dimensions = len(research_dimensions) - len(
+        _uncovered_research_dimensions(
+            research_dimensions,
+            explanation,
+            key_points,
+        )
+    )
+    redundant_items = sum(
+        _is_redundant_text(point, explanation + key_points[:index])
+        for index, point in enumerate(key_points)
+    ) + sum(
+        _is_redundant_text(paragraph, explanation[:index])
+        for index, paragraph in enumerate(explanation)
+    )
+    return covered_dimensions, -redundant_items
+
+
+def _build_expansion_prompt(
+    original_prompt: str,
+    generated: dict,
+    missing_dimensions: list[str],
+) -> str:
+    """Focused gap-repair prompt. Sends ONLY the gap context, not the full prompt."""
+    dimension_note = "\n".join(f"- {dimension}" for dimension in missing_dimensions)
+    return f"""
+BOUNDED REPORT EXPANSION — ADDRESS MISSING DIMENSIONS ONLY:
+
+The current report draft fails to cover these research dimensions:
+{dimension_note}
+
+YOUR TASK: Add NEW content that addresses ONLY these missing dimensions.
+- Use the source passages and research context already provided.
+- Preserve ALL existing supported content unchanged.
+- Do NOT repeat, rephrase, or regenerate existing paragraphs or insights.
+- Do NOT add filler, generic statements, or repetitive transitional phrases.
+- Each new sentence MUST advance understanding of the missing dimensions.
+- Cite sources where supported; use stable background knowledge where appropriate.
+
+Return the same JSON shape with updated explanation, key_points, and conclusion.
+
+CURRENT DRAFT (preserve all supported content):
+{json.dumps(generated, ensure_ascii=False)}
+""".strip()
+
+
+def _unique_points(
+    values: Any,
+    source_ids: set[str],
+    excluded_texts: list[str] | None = None,
+) -> list[str]:
+    result = []
+    seen = set()
+    existing_texts = list(excluded_texts or [])
+    for value in _as_list(values):
+        raw_point = _text(value, 1500)
+        if any(source_id not in source_ids for source_id in _citations(raw_point)):
+            continue
+        point = _valid_citations(raw_point, source_ids)
+        key = re.sub(r"\W+", " ", CITATION_RE.sub("", point).lower()).strip()
+        if (
+            point
+            and key not in seen
+            and not _is_redundant_text(point, existing_texts + result)
+        ):
+            seen.add(key)
+            result.append(point)
+        if len(result) >= MAX_INSIGHTS:
+            break
+    return result
+
+
+def _report_draft_fields(
+    generated: dict,
+    claims: list[dict],
+    source_ids: set[str],
+) -> dict:
+    explanation = _paragraphs(
+        generated.get("explanation") or generated.get("clear_explanation")
+    )
+    if not explanation:
+        explanation = [" ".join(_claim_sentence(claim) for claim in claims[:5])]
+    key_points = _unique_points(generated.get("key_points"), source_ids)
+    if not key_points:
+        key_points = [_claim_sentence(claim) for claim in claims[:MAX_INSIGHTS]]
+    conclusion = _text(generated.get("conclusion"), 6000)
+    if not conclusion:
+        conclusion = (
+            "Overall, the available retrieved sources support these findings: "
+            + " ".join(_claim_sentence(claim) for claim in claims[:3])
+        )
+    uncertainties = [
+        _text(value, 1000)
+        for value in _as_list(generated.get("uncertainties"))
+        if _text(value, 1000)
+    ]
+    return {
+        "explanation": explanation,
+        "key_points": key_points,
+        "conclusion": conclusion,
+        "uncertainties": uncertainties[:12],
+    }
+
+
+def _clean_audited_content(
+    audit: dict,
+    source_ids: set[str],
+) -> tuple[dict, int]:
+    explanation = _deduplicate_paragraphs(audit["explanation"])
+    key_points = _unique_points(
+        audit["key_points"],
+        source_ids,
+        excluded_texts=explanation,
+    )
+    conclusion = audit["conclusion"]
+    removed_redundant = 0
+    if conclusion and _is_redundant_text(
+        conclusion,
+        explanation + key_points,
+        threshold=0.92,
+    ):
+        conclusion = ""
+        removed_redundant += 1
+
+    uncertainties = _deduplicate_paragraphs(audit["uncertainties"])
+    return {
+        **audit,
+        "explanation": explanation,
+        "key_points": key_points,
+        "conclusion": conclusion,
+        "uncertainties": uncertainties,
+    }, removed_redundant
+
+
+def _audited_quality_score(
+    audit: dict,
+    research_dimensions: list[str],
+    redundant_count: int,
+) -> tuple[int, int, int]:
+    covered_dimensions = len(research_dimensions) - len(
+        _uncovered_research_dimensions(
+            research_dimensions,
+            audit["explanation"],
+            audit["key_points"],
+        )
+    )
+    return (
+        -audit["unsupported_statement_count"],
+        covered_dimensions,
+        -redundant_count,
+    )
+
+
+def _build_report_repair_prompt(
+    prompt: str,
+    audited_content: dict,
+    unsupported_statements: list[dict],
+    missing_dimensions: list[str],
+    conclusion_needs_rewrite: bool,
+) -> str:
+    repair_context = {
+        "currently_supported_content": {
+            "explanation": audited_content["explanation"],
+            "key_points": audited_content["key_points"],
+            "conclusion": audited_content["conclusion"],
+            "uncertainties": audited_content["uncertainties"],
+        },
+        "unsupported_draft_statements": unsupported_statements,
+        "uncovered_research_dimensions": missing_dimensions,
+        "conclusion_needs_rewrite": conclusion_needs_rewrite,
+    }
+    return f"""{prompt}
+
+BOUNDED REPORT REPAIR:
+Revise the current report using the original research question, complete
+source passages, and research context above. Preserve useful supported
+content. Replace a rejected statement only if the supplied sources support a
+more precise claim or stable background can explain it; otherwise omit it.
+Address uncovered dimensions only when evidence or safe background allows.
+Write a distinct conclusion that synthesizes the findings and genuine
+uncertainties. Do not mention this repair, citation checking, removed text,
+agent execution, or quality-control steps in any user-facing field.
+
+CURRENT AUDIT AND COVERAGE CONTEXT (internal; never reproduce):
+{json.dumps(repair_context, ensure_ascii=False)}
+
+Return the same JSON shape as the original report.
+""".strip()
+
+
+def _claim_sentence(claim: dict) -> str:
+    claim_text = str(claim["claim"]).rstrip(".!?")
+    citations = " ".join(
+        f"[{source_id}]"
+        for source_id in claim["supporting_evidence_ids"]
+    )
+    return f"{claim_text} {citations}."
+
+
+def _references(sources: list[dict], report_text: str) -> list[dict]:
+    used_ids = set(_citations(report_text))
+    return [
+        {
+            "id": source["id"],
+            "title": source["title"],
+            "url": source["url"],
+            "authors": source["authors"],
+            "source_type": source["source_type"],
+            "published_date": source["published_date"],
+            "venue": source["venue"],
+            "tier": source["tier"],
+            "cited": source["id"] in used_ids,
+        }
+        for source in sources
+        if source["id"] in used_ids
+    ]
+
+
+def _render_markdown(report: dict) -> str:
+    generated_at = str(report.get("generated_at") or "")
+    try:
+        research_date = datetime.fromisoformat(
+            generated_at.replace("Z", "+00:00")
+        ).strftime("%B %d, %Y")
+    except (ValueError, TypeError):
+        research_date = "Date unavailable"
+
+    lines = [
+        f"# {report.get('title') or 'Research Report'}",
+        "",
+        f"**Domain:** {report.get('domain') or 'General research'}"
+        f" · **Research date:** {research_date}",
+    ]
+    if report.get("research_question"):
+        lines.append(f"**Research question:** {report['research_question']}")
+
+    lines.extend(["", "## 1. Clear Explanation", ""])
+    paragraphs = report.get("explanation") or []
+    lines.extend("\n\n".join(paragraphs).splitlines())
+
+    lines.extend(["", "## 2. Key Insights", ""])
+    if report.get("key_points"):
+        lines.extend(f"- {point}" for point in report["key_points"])
+    else:
+        lines.append("The available evidence did not establish distinct insights.")
+
+    lines.extend(["", "## 3. Conclusion", ""])
+    lines.append(report.get("conclusion") or "The available evidence was insufficient to reach a conclusion.")
+
+    lines.extend(["", "## 4. References", ""])
+    references = [
+        source for source in report.get("sources", [])
+        if source.get("cited")
+    ]
+    if not references:
+        lines.append("No sources were cited in the report.")
+    for index, source in enumerate(references, start=1):
+        title = source.get("title") or "Untitled source"
+        url = source.get("url") or ""
+        linked_title = f"[{title}]({url})" if url else title
+        details = [
+            _text(source.get("authors"), 300),
+            _text(source.get("venue"), 300),
+            _text(source.get("published_date"), 80),
+        ]
+        details = [item for item in details if item]
+        publication = f" — {'; '.join(details)}" if details else ""
+        lines.append(f"{index}. [{source['id']}] {linked_title}{publication}")
+
+    return "\n".join(lines).strip()
+
+
+def _context_fallback_report(
+    query: str,
+    domain: str,
+    research_context: dict | None = None,
+) -> dict:
+    research_context = research_context or {}
+    targets = _report_targets(research_context)
+    prompt = f"""
+You are ResearchMind AI. No retrieved source passages or citations are available.
+Produce a useful, structured context-only answer to the research question below.
+
+RESEARCH QUESTION:
+{query}
+
+DOMAIN:
+{domain}
+
+RESEARCH CONTEXT (not retrieved evidence):
+{json.dumps(research_context, ensure_ascii=False, default=str)}
+
+Rules:
+- Clearly separate this from retrieved evidence.
+- Use only stable, well-established general knowledge.
+- Treat the research context as planning or analysis context only; it is not
+  independent source verification.
+- Do not present invented dates, statistics, studies, quotations, or source claims.
+- Do not include citations or fabricate a References section.
+- Include the main concepts, comparisons, mechanisms, tradeoffs, limitations,
+  and practical implications requested by the question.
+- Match the query's required depth: aim for {targets["paragraphs"]} clear
+  paragraphs and {targets["insights"]} concise insights only when they are
+  distinct and useful.
+- State that live or document evidence was unavailable.
+
+Return ONLY valid JSON with exactly these keys:
+{{
+  "title": "Specific report title",
+  "explanation": ["A substantial context-only paragraph scaled to the query."],
+  "key_points": ["A distinct, uncited context insight."],
+  "conclusion": "A substantial context-only conclusion.",
+  "uncertainties": ["Live or document evidence was unavailable."]
+}}
+""".strip()
+    try:
+        generated = request_report_json(prompt)
+    except Exception as exc:
+        logger.warning("Context-only report fallback failed: %s", exc)
+        return _insufficient_report(query, domain)
+
+    explanation = _paragraphs(
+        generated.get("explanation")
+        or generated.get("clear_explanation")
+    )
+    key_points = _unique_points(generated.get("key_points"), set())
+    key_points = [
+        point if point.casefold().startswith("context:")
+        else f"Context: {point}"
+        for point in key_points
+    ]
+    conclusion = _text(generated.get("conclusion"), 6000)
+    uncertainties = [
+        _text(value, 1000)
+        for value in _as_list(generated.get("uncertainties"))
+        if _text(value, 1000)
+    ]
+    if not explanation:
+        explanation = [
+            "Context-only information is available, but live or uploaded "
+            "source passages could not be retrieved for this report."
+        ]
+    if not conclusion:
+        conclusion = (
+            "This is a context-only synthesis; it should not be treated as "
+            "a finding supported by retrieved evidence."
+        )
+    message = (
+        "No retrieved evidence was available for this report. The following "
+        "sections provide clearly labeled context-only general information "
+        "and are not cited research findings."
+    )
+    report = {
+        "title": _text(generated.get("title"), 500) or f"Research Report: {query[:120]}",
+        "domain": domain,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "research_question": query,
+        "answer": " ".join(explanation),
+        "explanation": explanation,
+        "details": [{
+            "heading": "Clear Explanation",
+            "body": "\n\n".join(explanation),
+        }],
+        "key_points": key_points,
+        "conclusion": conclusion,
+        "sources": [],
+        "references": [],
+        "uncertainties": uncertainties or [
+            "Live or uploaded source evidence was unavailable."
+        ],
+        "limitations": uncertainties,
+        "conflicts": [],
+        "evidence_sufficient": False,
+        "answer_grounded": False,
+        "evidence_status": {
+            "sufficient": False,
+            "verified_claims": 0,
+            "contradicted_claims": 0,
+            "insufficient_claims": 0,
+        },
+        "sections": [],
+        "executive_summary": {
+            "content": message,
+            "confidence": "context_only",
+            "evidence_count": 0,
+            "limitations_count": len(uncertainties),
+        },
+    }
+    report["report_markdown"] = _render_markdown(report)
+    return report
+
+
+def _insufficient_report(query: str, domain: str) -> dict:
+    message = (
+        "No accepted source material was available to answer this question "
+        "reliably. Add relevant documents or try again when research sources "
+        "are available; this report does not draw conclusions without "
+        "supporting evidence."
+    )
+    report = {
+        "title": f"Research Report: {query[:120]}",
+        "domain": domain,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "research_question": query,
+        "answer": message,
+        "explanation": [message],
+        "details": [{"heading": "Clear Explanation", "body": message}],
+        "key_points": [],
+        "conclusion": (
+            "The available research does not support a reliable answer to "
+            "this question. No conclusion about the topic should be drawn "
+            "until relevant source material can be reviewed."
+        ),
+        "sources": [],
+        "references": [],
+        "uncertainties": [],
+        "limitations": [],
+        "conflicts": [],
+        "evidence_sufficient": False,
+        "evidence_status": {
+            "sufficient": False,
+            "verified_claims": 0,
+            "contradicted_claims": 0,
+            "insufficient_claims": 0,
+        },
+        "sections": [],
+        "executive_summary": {
+            "content": message,
+            "confidence": "insufficient",
+            "evidence_count": 0,
+            "limitations_count": 0,
+        },
+    }
+    report["report_markdown"] = _render_markdown(report)
+    return report
+
+
+def generate_research_report(
+    query: str,
+    domain: str,
+    evidence: list[dict[str, Any]],
+    critic_results: dict[str, Any],
+    trend_results: dict[str, Any],
+    verification_results: dict[str, Any],
+    judge_results: dict[str, Any],
+    analysis: Any = None,
+    research_results: Any = None,
+) -> dict[str, Any]:
+    """Synthesize research context, retrieved sources, and agent analysis."""
+    query = _text(query, 2000)
+    domain = _text(domain, 100) or "general"
+    analysis_data = _as_dict(analysis)
+    sources = _source_records(evidence)
+    claims = _verified_claims(verification_results, sources)
+    research_context = _report_context(
+        research_results,
+        analysis_data,
+        critic_results,
+        trend_results,
+        verification_results,
+        judge_results,
+    )
+
+    rejected_ids = {
+        _normalize_id(value)
+        for value in _as_list(_as_dict(judge_results).get("rejected_evidence_ids"))
+        if _normalize_id(value)
+    }
+    sources = [source for source in sources if source["id"] not in rejected_ids]
+    allowed_ids = {source["id"] for source in sources}
+    claims = [
+        {
+            **claim,
+            "supporting_evidence_ids": [
+                source_id for source_id in claim["supporting_evidence_ids"]
+                if source_id in allowed_ids
+            ],
+        }
+        for claim in claims
+    ]
+    claims = [claim for claim in claims if claim["supporting_evidence_ids"]]
+
+    if not sources:
+        return _context_fallback_report(query, domain, research_context)
+    if not claims:
+        claims = _fallback_claims(sources)
+
+    gaps = _known_gaps(
+        critic_results,
+        trend_results,
+        verification_results,
+        judge_results,
+    )
+
+    # Extract missing dimensions from critic for explicit prompt surfacing
+    missing_dimensions = _as_list(_as_dict(critic_results).get("missing_dimensions"))
+    missing_dimensions = [_text(dim, 240) for dim in missing_dimensions if _text(dim, 240)]
+
+    targets = _report_targets(research_context, len(claims))
+
+    prompt = _build_report_prompt(
+        query,
+        domain,
+        sources,
+        claims,
+        gaps,
+        research_context,
+        missing_dimensions,
+    )
+    generated = request_report_json(prompt)
+
+    explanation = _paragraphs(
+        generated.get("explanation")
+        or generated.get("clear_explanation")
+    )
+    if not explanation:
+        explanation = [" ".join(_claim_sentence(claim) for claim in claims[:5])]
+    key_points = _unique_points(generated.get("key_points"), allowed_ids)
+    if not key_points:
+        key_points = [
+            _claim_sentence(claim)
+            for claim in claims[:MAX_INSIGHTS]
+        ]
+
+    # Expansion gated ONLY on uncovered dimensions
+    if _needs_report_expansion(
+        explanation, key_points, sources, targets,
+        research_dimensions=_as_list(analysis_data.get("research_dimensions")),
+    ):
+        expanded = request_report_json(
+            _build_expansion_prompt(prompt, generated, missing_dimensions)
+        )
+        expanded_explanation = _paragraphs(
+            expanded.get("explanation")
+            or expanded.get("clear_explanation")
+        )
+        expanded_key_points = _unique_points(
+            expanded.get("key_points"),
+            allowed_ids,
+        )
+        if not expanded_key_points:
+            expanded_key_points = [
+                _claim_sentence(claim)
+                for claim in claims[:MAX_INSIGHTS]
+            ]
+
+        current_quality = (
+            min(_word_count(" ".join(explanation)), targets["words"])
+            / targets["words"]
+            + min(len(key_points), targets["insights"]) / targets["insights"]
+        )
+        expanded_quality = (
+            min(
+                _word_count(" ".join(expanded_explanation)),
+                targets["words"],
+            )
+            / targets["words"]
+            + min(len(expanded_key_points), targets["insights"]) / targets["insights"]
+        )
+        if expanded_quality > current_quality:
+            generated = expanded
+            explanation = expanded_explanation
+            key_points = expanded_key_points
+
+    conclusion = _text(generated.get("conclusion"), 6000)
+    if not conclusion:
+        conclusion = (
+            "Overall, the available retrieved sources support these findings: "
+            + " ".join(_claim_sentence(claim) for claim in claims[:3])
+        )
+
+    uncertainties = [
+        _text(value, 1000)
+        for value in _as_list(generated.get("uncertainties"))
+    ]
+    uncertainties = [value for value in uncertainties if value][:12]
+
+    citation_audit = _audit_report_citations(
+        explanation,
+        key_points,
+        conclusion,
+        uncertainties,
+        sources,
+    )
+    explanation = citation_audit["explanation"]
+    key_points = citation_audit["key_points"]
+    conclusion = citation_audit["conclusion"]
+    uncertainties = citation_audit["uncertainties"]
+    unsupported_statement_count = citation_audit[
+        "unsupported_statement_count"
+    ]
+
+    explanation = _deduplicate_paragraphs(citation_audit["explanation"])
+    key_points = _unique_points(
+        citation_audit["key_points"], allowed_ids, excluded_texts=explanation
+    )
+    
+    # CRITICAL FALLBACK: If the strict citation audit removes all key points, 
+    # fall back to verified claims to prevent "no distinct insights" output.
+    if not key_points:
+        fallback_points = [_claim_sentence(claim) for claim in claims[:MAX_INSIGHTS]]
+        if fallback_points:
+            key_points = fallback_points
+        else:
+            key_points = ["The retrieved sources provide foundational information on this topic, though distinct, granular insights require further targeted investigation."]
+
+    conclusion = citation_audit["conclusion"]
+    uncertainties = _deduplicate_paragraphs(citation_audit["uncertainties"])
+    unsupported_statement_count = citation_audit["unsupported_statement_count"]
+
+    # Internal audit diagnostics live in evidence_status only. They are never
+    # appended to explanation, key_points, conclusion or uncertainties.
+    if not explanation:
+        explanation = [
+            "The retrieved passages did not establish a source-supported "
+            "explanation for this question."
+        ]
+    if not conclusion:
+        conclusion = (
+            "The available research does not establish a source-supported "
+            "answer to this question."
+        )
+
+    conflicts = [
+        _text(value, 1000)
+        for value in _as_list(_as_dict(judge_results).get("unresolved_conflicts"))
+        if _text(value, 1000)
+    ][:12]
+
+    report_text = "\n".join(explanation + key_points + [conclusion])
+    references = _references(sources, report_text)
+    cited_ids = {source["id"] for source in references}
+    reliable_ids = {
+        source["id"]
+        for source in references
+        if source["tier"] not in {"weak", "unknown"}
+    }
+    sufficient = (
+        len(claims) >= 2
+        and len(cited_ids) >= 2
+        and len(reliable_ids) >= 2
+    )
+    title = _text(generated.get("title"), 500) or f"Research Report: {query[:120]}"
+    answer = " ".join(explanation)
+    contradicted_count = len(
+        _as_list(_as_dict(verification_results).get("contradicted_claims"))
+    )
+    insufficient_count = len(
+        _as_list(
+            _as_dict(verification_results).get("insufficient_evidence_claims")
+            or _as_dict(verification_results).get("insufficient_claims")
+        )
+    )
+    generated_at = datetime.now(timezone.utc).isoformat()
+    research_id = _text(
+        analysis_data.get("research_id") or analysis_data.get("run_id"),
+        200,
+    )
+
+    report = {
+        "title": title,
+        "domain": domain,
+        "generated_at": generated_at,
+        "research_question": query,
+        "answer": answer,
+        "explanation": explanation,
+        "details": [{
+            "heading": "Clear Explanation",
+            "body": "\n\n".join(explanation),
+        }],
+        "key_points": key_points,
+        "conclusion": conclusion,
+        "sources": references,
+        "references": references,
+        "uncertainties": uncertainties,
+        "limitations": uncertainties,
+        "conflicts": conflicts,
+        "evidence_sufficient": sufficient,
+        "answer_grounded": bool(cited_ids),
+        "evidence_status": {
+            "sufficient": sufficient,
+            "verified_claims": len(claims),
+            "contradicted_claims": contradicted_count,
+            "insufficient_claims": insufficient_count,
+            "citation_support_status": citation_audit[
+                "citation_support_status"
+            ],
+            "unsupported_statements_removed": unsupported_statement_count,
+        },
+        "sections": [
+            {
+                "id": "clear-explanation",
+                "type": "analysis",
+                "title": "Clear Explanation",
+                "claims": [
+                    {"text": paragraph, "citations": _citations(paragraph)}
+                    for paragraph in explanation
+                ],
+            },
+            {
+                "id": "key-insights",
+                "type": "finding",
+                "title": "Key Insights",
+                "claims": [
+                    {"text": point, "citations": _citations(point)}
+                    for point in key_points
+                ],
+            },
+        ],
+        "metadata": {
+            "title": title,
+            "domain": domain,
+            "generated_at": generated_at,
+            "research_id": research_id,
+        },
+        "executive_summary": {
+            "content": answer,
+            "confidence": "moderate" if sufficient else "low",
+            "evidence_count": len(references),
+            "limitations_count": len(uncertainties),
+        },
+        "methodology_line": "",
+        "violations": [],
+        "boundary_violations": [],
+    }
+    report["report_markdown"] = _render_markdown(report)
+    return report

@@ -1,238 +1,158 @@
-
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   User,
   Mail,
-  ShieldCheck,
+  Bell,
   LogOut,
-  Settings as SettingsIcon,
-  LoaderCircle,
-  AlertCircle,
+  Shield,
+  Info,
 } from "lucide-react";
 
 import api from "../services/api";
 import Sidebar from "../components/Sidebar";
 import "./Settings.css";
 
-function Settings() {
+export default function Settings() {
   const navigate = useNavigate();
-
   const [user, setUser] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
-  const [loggingOut, setLoggingOut] = useState(false);
+  const [notifications, setNotifications] = useState(true);
 
   useEffect(() => {
     let cancelled = false;
-
-    const loadProfile = async () => {
+    async function loadUser() {
       try {
-        setLoading(true);
-        setError("");
-
         const response = await api.get("/auth/me");
-
-        if (!cancelled) {
-          setUser(response.data);
-        }
+        if (!cancelled) setUser(response.data);
       } catch (err) {
-        if (!cancelled) {
-          setError(
-            err.response?.data?.detail ||
-              "Unable to load your account information."
-          );
-        }
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-        }
+        console.error("Failed to load user", err);
       }
-    };
-
-    loadProfile();
-
-    return () => {
-      cancelled = true;
-    };
+    }
+    loadUser();
+    return () => { cancelled = true; };
   }, []);
 
-  async function handleLogout() {
-    if (loggingOut) return;
-
-    setLoggingOut(true);
-
-    try {
-      await api.post("/auth/logout");
-    } catch (error) {
-      console.error("Logout request failed:", error);
-    } finally {
-      localStorage.removeItem("access_token");
-      navigate("/login", { replace: true });
-    }
+  function handleLogout() {
+    localStorage.removeItem("access_token");
+    navigate("/login");
   }
+
+  const name = user?.full_name || user?.name || "Researcher";
+  const email = user?.email || "user@example.com";
 
   return (
     <div className="app-layout">
-      <Sidebar user={user} />
+      <Sidebar />
 
-      <main className="settings-page">
-        <header className="settings-header">
+      <main className="page settings-page">
+        <header className="page-header">
           <div>
-            <p className="page-eyebrow">PREFERENCES</p>
-            <h1>Settings</h1>
-            <p>Manage your account and application access.</p>
-          </div>
-
-          <div className="settings-header-icon">
-            <SettingsIcon size={25} />
+            <h1 className="page-title">Settings</h1>
+            <p className="page-subtitle">Manage your account and preferences</p>
           </div>
         </header>
 
-        {loading ? (
-          <div className="settings-message">
-            <LoaderCircle className="spin" size={28} />
-            <p>Loading account information...</p>
+        <div className="settings-grid">
+          {/* Profile Card */}
+          <div className="card settings-card">
+            <div className="card-header">
+              <div className="settings-icon-wrap">
+                <User size={20} />
+              </div>
+              <div>
+                <h2 className="card-title">Profile Information</h2>
+                <p className="card-description">Your account details</p>
+              </div>
+            </div>
+            <div className="settings-content">
+              <div className="setting-row">
+                <label className="setting-label">Full Name</label>
+                <div className="setting-value">{name}</div>
+              </div>
+              <div className="setting-row">
+                <label className="setting-label">Email Address</label>
+                <div className="setting-value">{email}</div>
+              </div>
+            </div>
           </div>
-        ) : (
-          <>
-            {error && (
-              <div className="settings-error">
-                <AlertCircle size={19} />
-                <span>{error}</span>
+
+          {/* Preferences Card */}
+          <div className="card settings-card">
+            <div className="card-header">
+              <div className="settings-icon-wrap">
+                <Bell size={20} />
               </div>
-            )}
-
-            <section className="settings-section">
-              <div className="settings-section-heading">
-                <User size={21} />
-
-                <div>
-                  <h2>Account Information</h2>
-                  <p>Your registered ResearchMind account.</p>
-                </div>
+              <div>
+                <h2 className="card-title">Preferences</h2>
+                <p className="card-description">Customize your experience</p>
               </div>
-
-              {user ? (
-                <div className="settings-profile">
-                  <div className="settings-avatar">
-                    {(user.username || user.email || "U")
-                      .charAt(0)
-                      .toUpperCase()}
-                  </div>
-
-                  <div className="settings-profile-details">
-                    <h3>{user.username || "User"}</h3>
-                    <p>{user.email || "Email unavailable"}</p>
-                  </div>
+            </div>
+            <div className="settings-content">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <label className="setting-label">Email Notifications</label>
+                  <p className="setting-desc">Receive weekly research digests</p>
                 </div>
-              ) : (
-                <p className="settings-empty">
-                  Account information is unavailable.
-                </p>
-              )}
-
-              <div className="settings-info-row">
-                <div className="settings-info-icon">
-                  <User size={19} />
-                </div>
-
-                <div>
-                  <span>Username</span>
-                  <strong>{user?.username || "Not available"}</strong>
-                </div>
+                <label className="toggle-switch">
+                  <input
+                    type="checkbox"
+                    checked={notifications}
+                    onChange={(e) => setNotifications(e.target.checked)}
+                  />
+                  <span className="toggle-slider"></span>
+                </label>
               </div>
+            </div>
+          </div>
 
-              <div className="settings-info-row">
-                <div className="settings-info-icon">
-                  <Mail size={19} />
-                </div>
-
-                <div>
-                  <span>Email address</span>
-                  <strong>{user?.email || "Not available"}</strong>
-                </div>
+          {/* Security / Session Card */}
+          <div className="card settings-card">
+            <div className="card-header">
+              <div className="settings-icon-wrap">
+                <Shield size={20} />
               </div>
-
-              <div className="settings-info-row">
-                <div className="settings-info-icon">
-                  <ShieldCheck size={19} />
-                </div>
-
-                <div>
-                  <span>Account status</span>
-                  <strong>
-                    {user?.is_active === false
-                      ? "Inactive"
-                      : user
-                        ? "Active"
-                        : "Unavailable"}
-                  </strong>
-                </div>
+              <div>
+                <h2 className="card-title">Session</h2>
+                <p className="card-description">Manage your login status</p>
               </div>
-            </section>
-
-            <section className="settings-section">
-              <div className="settings-section-heading">
-                <ShieldCheck size={21} />
-
-                <div>
-                  <h2>Application Information</h2>
-                  <p>About your research workspace.</p>
+            </div>
+            <div className="settings-content">
+              <div className="setting-row">
+                <div className="setting-info">
+                  <label className="setting-label">Sign Out</label>
+                  <p className="setting-desc">End your current session on this device</p>
                 </div>
+                <button className="btn btn-secondary btn-danger-outline" onClick={handleLogout}>
+                  <LogOut size={16} /> Sign Out
+                </button>
               </div>
+            </div>
+          </div>
 
-              <div className="settings-info-row">
-                <div className="settings-info-icon">
-                  <SettingsIcon size={19} />
-                </div>
-
-                <div>
-                  <span>Application</span>
-                  <strong>ResearchMind AI</strong>
-                </div>
+          {/* About Card */}
+          <div className="card settings-card">
+            <div className="card-header">
+              <div className="settings-icon-wrap">
+                <Info size={20} />
               </div>
-
-              <div className="settings-info-row">
-                <div className="settings-info-icon">
-                  <ShieldCheck size={19} />
-                </div>
-
-                <div>
-                  <span>Authentication</span>
-                  <strong>
-                    JWT-based authentication with automatic refresh
-                  </strong>
-                </div>
+              <div>
+                <h2 className="card-title">About</h2>
+                <p className="card-description">Application information</p>
               </div>
-            </section>
-
-            <section className="settings-section logout-section">
-              <div className="settings-section-heading">
-                <LogOut size={21} />
-
-                <div>
-                  <h2>Sign Out</h2>
-                  <p>
-                    Sign out of your ResearchMind account on this browser.
-                  </p>
-                </div>
+            </div>
+            <div className="settings-content">
+              <div className="setting-row">
+                <label className="setting-label">Version</label>
+                <div className="setting-value">1.0.0 (Beta)</div>
               </div>
-
-              <button
-                className="settings-logout-btn"
-                onClick={handleLogout}
-                disabled={loggingOut}
-              >
-                <LogOut size={18} />
-                {loggingOut ? "Signing out..." : "Log Out"}
-              </button>
-            </section>
-          </>
-        )}
+              <div className="setting-row">
+                <label className="setting-label">Build</label>
+                <div className="setting-value">2026.11.22</div>
+              </div>
+            </div>
+          </div>
+        </div>
       </main>
     </div>
   );
 }
-
-export default Settings;

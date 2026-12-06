@@ -14,6 +14,10 @@ DOMAIN_POLICIES = {
         "max_age_days": 730,
         "verification_interval_days": 365,
     },
+    "healthcare": {
+        "max_age_days": 365,
+        "verification_interval_days": 180,
+    },
     "agriculture": {
         "max_age_days": 180,
         "verification_interval_days": 90,
@@ -30,19 +34,35 @@ DOMAIN_POLICIES = {
         "max_age_days": None,
         "verification_interval_days": 90,
     },
+    "technology": {
+        "max_age_days": 180,
+        "verification_interval_days": 90,
+    },
+    "automotive": {
+        "max_age_days": 365,
+        "verification_interval_days": 180,
+    },
+    "general": {
+        "max_age_days": 365,
+        "verification_interval_days": 180,
+    },
 }
 
 
 def normalize_domain(domain):
     if not domain:
-        return None
+        return "general"
 
-    domain = domain.strip().lower()
+    domain = domain.strip().lower().replace("-", "_").replace(" ", "_")
 
     if domain == "scientific_research":
         return "scientific"
+    if domain in {"medical", "health"}:
+        return "healthcare"
+    if domain in {"other", "economics", "economy", "history", "historical"}:
+        return "general"
 
-    return domain
+    return domain if domain in DOMAIN_POLICIES else "general"
 
 
 def make_aware(value):
@@ -236,4 +256,34 @@ def decide_research_memory_action(memories, freshness_results):
     return {
         "action": "RESEARCH",
         "reason": "Source freshness could not be safely established.",
+    }
+
+
+def assess_document_freshness(document, domain, now=None):
+    """Assess freshness of an indexed RAG Document using creation/verification timestamps."""
+    now = make_aware(now or datetime.now(timezone.utc))
+    domain = normalize_domain(domain)
+    policy = DOMAIN_POLICIES.get(domain, DOMAIN_POLICIES["general"])
+
+    verified_at = make_aware(getattr(document, "source_license_verified_at", None))
+    created_at = make_aware(getattr(document, "created_at", None))
+    reference_time = verified_at or created_at
+    if reference_time is None:
+        return {
+            "status": "UNVERIFIED",
+            "reason": "Document ingestion date is unavailable.",
+            "age_days": None,
+        }
+    age_days = max(0, (now - reference_time).days)
+    max_age = policy.get("max_age_days")
+    if max_age is not None and age_days > max_age:
+        return {
+            "status": "STALE",
+            "reason": f"Indexed document is older than {max_age} days for '{domain}'.",
+            "age_days": age_days,
+        }
+    return {
+        "status": "FRESH",
+        "reason": "Indexed document is within domain freshness window.",
+        "age_days": age_days,
     }

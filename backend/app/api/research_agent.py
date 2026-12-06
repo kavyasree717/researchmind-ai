@@ -2,13 +2,14 @@ import uuid
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.core.security import get_current_user
 from app.database import get_db
 from app.models.user import User
 from app.services.research_agent import run_research
+from app.services.query_analyzer import normalize_domain
 
 
 router = APIRouter(
@@ -23,6 +24,15 @@ Domain = Literal[
     "government_policy",
     "education",
     "law",
+    "healthcare",
+    "technology",
+    "automotive",
+    "general",
+    "medical",
+    "history",
+    "historical",
+    "economics",
+    "economy",
 ]
 
 
@@ -32,6 +42,14 @@ class ResearchRequest(BaseModel):
     use_web: bool | None = None
     use_documents: bool = False
     session_id: uuid.UUID | None = None
+
+    @field_validator("domain", mode="before")
+    @classmethod
+    def _normalize_domain(cls, value: object) -> str:
+        normalized = normalize_domain(value)
+        if normalized is None:
+            raise ValueError("domain must be a supported research domain")
+        return normalized
 
 
 @router.post("/run")

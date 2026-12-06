@@ -1,32 +1,35 @@
-
 import logging
-
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
-from typing import Literal
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.core.security import get_current_user
 from app.models.user import User
-from app.services.query_analyzer import analyze_query
+from app.services.query_analyzer import analyze_query, normalize_domain
+from app.core.security import create_research_plan_token
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/analyzer", tags=["Query Analyzer"])
 
-Domain = Literal[
-    "scientific",
-    "agriculture",
-    "government_policy",
-    "education",
-    "law",
-]
-
 
 class AnalyzeRequest(BaseModel):
-    query: str
-    domain: Domain | None = None
+    query: str = Field(min_length=3, max_length=2000)
+    domain: str | None = Field(default=None, max_length=80)
+    use_web: bool | None = None
+    use_documents: bool | None = None
+    @field_validator("domain", mode="before")
+    @classmethod
+    def _normalize_domain(cls, value: object) -> str | None:
+        normalized = normalize_domain(value)
+        if normalized is not None or value is None:
+            return normalized
+        if str(value).strip().lower() in {
+            "", "auto", "automatic", "none", "null", "detect", "auto_detect",
+        }:
+            return None
+        return str(value)
 
 
 @router.post("/analyze")
@@ -39,8 +42,21 @@ def analyze(
         result = analyze_query(
             request.query,
             selected_domain=request.domain,
+            use_web=request.use_web,
+            use_documents=request.use_documents,
         )
-        return result.model_dump()
+        analysis = result.model_dump()
+        return {
+            **analysis,
+            "analysis_token": create_research_plan_token(
+                user_id=str(current_user.id),
+                query=request.query,
+                domain=request.domain,
+                use_web=request.use_web,
+                use_documents=request.use_documents,
+                analysis=analysis,
+            ),
+        }
 
     except Exception:
         logger.exception("Query Analyzer failed")

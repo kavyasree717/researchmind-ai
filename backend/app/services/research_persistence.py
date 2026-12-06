@@ -1,8 +1,10 @@
 
 from datetime import datetime, timezone
 from hashlib import sha256
+from typing import Any
 from uuid import UUID
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.research import ResearchSession, ResearchRun, Source
@@ -13,7 +15,7 @@ from app.models.report import Report
 from app.services.embeddings import embed_texts
 
 
-def to_dict(value):
+def to_dict(value: Any) -> Any:
     """Convert Pydantic models into dictionaries."""
 
     if value is None:
@@ -101,7 +103,7 @@ def generate_evidence_embeddings(
         return []
 
     texts = [
-        item["content"]
+        f"{item.get('title') or ''}\n{item['content']}".strip()
         for item in evidence_items
     ]
 
@@ -128,10 +130,13 @@ def save_or_update_source(
     session: ResearchSession,
     item: dict,
     domain: str,
+    *,
+    verified_ids: set[str] | None = None,
 ) -> Source | None:
-    """Create or update a web source within the research session."""
+    """Create or update a web or scholarly source within the research session."""
 
-    if item.get("source_type") != "web" or not item.get("url"):
+    source_type = str(item.get("source_type") or "").lower()
+    if source_type not in {"web", "scholarly"} or not item.get("url"):
         return None
 
     url = str(item["url"]).strip()
@@ -173,16 +178,20 @@ def save_or_update_source(
         or item.get("published_at")
     )
 
+    item_id = str(item.get("evidence_id") or item.get("id") or "").strip().upper()
+    is_verified = bool(verified_ids and item_id in verified_ids)
+
     if source is None:
         source = Source(
             session_id=session.id,
             title=item.get("title") or "Untitled source",
             url=url,
-            source_type="web",
+            source_type=source_type,
             domain=domain,
             published_at=published_date,
             retrieved_at=now,
-            freshness_status="unverified",
+            last_verified_at=now if is_verified else None,
+            freshness_status="fresh" if is_verified else "unverified",
             content_hash=content_hash,
             source_metadata={
                 "relevance_score": item.get("relevance_score"),
@@ -194,6 +203,7 @@ def save_or_update_source(
 
     else:
         source.title = item.get("title") or source.title
+        source.source_type = source_type
         source.domain = domain
         source.retrieved_at = now
         source.content_hash = content_hash
@@ -207,8 +217,12 @@ def save_or_update_source(
         )
         source.source_metadata = source_metadata
 
-        # Newly retrieved content needs freshness assessment.
-        source.freshness_status = "unverified"
+        if is_verified:
+            source.last_verified_at = now
+            source.freshness_status = "fresh"
+        else:
+            # Newly retrieved content needs freshness assessment unless verified in this run.
+            source.freshness_status = "unverified"
 
         db.flush()
 
@@ -221,6 +235,8 @@ def save_research_sources(
     run: ResearchRun,
     evidence_items: list[dict],
     domain: str,
+    *,
+    verified_ids: set[str] | None = None,
 ):
     """
     Save sources and evidence.
@@ -244,6 +260,7 @@ def save_research_sources(
             session=session,
             item=item,
             domain=domain,
+            verified_ids=verified_ids,
         )
 
         document_chunk_id = parse_uuid(
@@ -255,18 +272,32 @@ def save_research_sources(
             "evidence_id": item["evidence_id"],
             "title": item.get("title"),
             "url": item.get("url"),
+            "doi": item.get("doi"),
+            "authors": item.get("authors"),
+            "venue": item.get("venue"),
             "page_number": item.get("page_number"),
             "published_date": item.get(
                 "published_date",
                 item.get("published_at"),
             ),
+            "retrieval_date": item.get("retrieval_date"),
             "relevance_score": item.get("relevance_score"),
+            "freshness_status": (
+                "fresh"
+                if verified_ids and str(item["evidence_id"]).strip().upper() in verified_ids
+                else item.get("freshness_status")
+            ),
             "from_memory": item.get("from_memory", False),
             "document_id": item.get("document_id"),
             "document_chunk_id": (
                 str(document_chunk_id)
                 if document_chunk_id else None
             ),
+            "is_public": item.get("is_public", False),
+            "source_key": item.get("source_key"),
+            "license": item.get("license"),
+            "license_url": item.get("license_url"),
+            "attribution": item.get("attribution"),
         }
 
         evidence = Evidence(
@@ -296,7 +327,7 @@ def save_agent_output(
     session: ResearchSession,
     run: ResearchRun,
     agent_name: str,
-    output: dict,
+    output: dict[str, Any],
     query: str,
 ):
     """Save one agent's result."""
@@ -306,14 +337,39 @@ def save_agent_output(
     if not output:
         return None
 
+    allowed_statuses = {
+        "completed",
+        "fallback",
+        "insufficient",
+        "failed",
+        "not_selected",
+        "skipped",
+        "skipped_no_evidence",
+    }
+    status = output.get("execution_status")
+    if not isinstance(status, str) or status not in allowed_statuses:
+        status = (
+            "failed"
+            if output.get("error") or output.get("invalid") is True
+            else "completed"
+        )
+
+    error_message = (
+        output.get("error_message")
+        or output.get("error")
+        or output.get("failure_reason")
+    )
+    if error_message is not None:
+        error_message = str(error_message)[:2000]
+
     record = AgentOutput(
         session_id=session.id,
         research_run_id=run.id,
         agent_name=agent_name,
-        status="completed",
+        status=status,
         input_summary=query[:1000],
         output=output,
-        error_message=None,
+        error_message=error_message,
         completed_at=datetime.now(timezone.utc),
     )
 
@@ -335,6 +391,12 @@ def save_research_report(
     if not report_data:
         return None
 
+    latest_version = (
+        db.query(func.max(Report.version))
+        .filter(Report.research_run_id == run.id)
+        .scalar()
+    )
+
     report = Report(
         session_id=session.id,
         research_run_id=run.id,
@@ -343,12 +405,46 @@ def save_research_report(
         markdown_content=report_data.get(
             "report_markdown", ""
         ),
-        version=1,
+        version=(latest_version or 0) + 1,
     )
 
     db.add(report)
 
     return report
+
+
+def _execution_trace_summary(trace: Any) -> dict[str, Any]:
+    """Keep useful per-agent execution metadata without persisting raw errors."""
+
+    trace = to_dict(trace)
+    if not isinstance(trace, dict):
+        return {}
+
+    retained_fields = (
+        "name",
+        "kind",
+        "selected",
+        "executed",
+        "succeeded",
+        "status",
+        "skip_reason",
+        "model",
+        "provider",
+        "model_source",
+        "duration_ms",
+        "fallback",
+        "summary",
+    )
+
+    return {
+        name: {
+            key: entry[key]
+            for key in retained_fields
+            if key in entry
+        }
+        for name, entry in trace.items()
+        if isinstance(name, str) and isinstance(entry, dict)
+    }
 
 
 def persist_research_execution(
@@ -357,21 +453,27 @@ def persist_research_execution(
     run: ResearchRun,
     query: str,
     domain: str,
-    research: dict,
-    critic_results: dict,
-    trend_results: dict,
-    verification_results: dict,
-    judge_results: dict,
-    report: dict,
-):
+    research: dict[str, Any],
+    critic_results: dict[str, Any],
+    trend_results: dict[str, Any],
+    verification_results: dict[str, Any],
+    judge_results: dict[str, Any],
+    report: dict[str, Any],
+    analysis: Any = None,
+    trace: dict[str, Any] | None = None,
+    run_status: str = "completed",
+) -> dict[str, Any]:
     """
-    Persist all outputs from one completed research execution.
+    Persist all outputs from one research execution atomically.
 
-    The caller creates the session and run before invoking this function.
-    All persistence operations are committed together.
+    The caller creates and commits the running record before invoking this
+    function. Result records and the final run state are committed together.
     """
 
     try:
+        if run_status not in {"completed", "failed"}:
+            raise ValueError("Research run status must be completed or failed.")
+
         research = to_dict(research)
         critic_results = to_dict(critic_results)
         trend_results = to_dict(trend_results)
@@ -386,12 +488,29 @@ def persist_research_execution(
                 "Research evidence must be a list."
             )
 
+        verified_ids: set[str] = set()
+        if verification_results.get("execution_status") == "completed":
+            for claim in verification_results.get("verified_claims") or []:
+                if isinstance(claim, dict):
+                    for eid in claim.get("supporting_evidence_ids") or []:
+                        if eid:
+                            verified_ids.add(str(eid).strip().upper())
+
+        # Cited sources confirmed by a completed citation-support audit were
+        # also verified in this run and can be reused while within interval.
+        ev_status = report.get("evidence_status") if isinstance(report, dict) else None
+        if isinstance(ev_status, dict) and ev_status.get("citation_support_status") == "completed":
+            for src in (report.get("sources") or []):
+                if isinstance(src, dict) and src.get("cited") and src.get("id"):
+                    verified_ids.add(str(src["id"]).strip().upper())
+
         saved_evidence = save_research_sources(
             db=db,
             session=session,
             run=run,
             evidence_items=evidence_items,
             domain=domain,
+            verified_ids=verified_ids,
         )
 
         agent_outputs = {
@@ -424,13 +543,23 @@ def persist_research_execution(
             report_data=report,
         )
 
-        run.status = "completed"
+        execution_plan = to_dict(run.execution_plan)
+        if not isinstance(execution_plan, dict):
+            execution_plan = {}
+
+        analysis_data = to_dict(analysis)
+        if isinstance(analysis_data, dict):
+            execution_plan.update(analysis_data)
+        if trace is not None:
+            execution_plan["trace"] = _execution_trace_summary(trace)
+        run.execution_plan = execution_plan
+        run.status = run_status
         run.completed_at = datetime.now(timezone.utc)
 
         db.commit()
 
         return {
-            "status": "completed",
+            "status": run_status,
             "research_run_id": str(run.id),
             "evidence_saved": len(saved_evidence),
             "agent_outputs_saved": saved_agent_outputs,

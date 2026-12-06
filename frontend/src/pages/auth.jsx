@@ -3,99 +3,90 @@ import { useNavigate } from "react-router-dom";
 import {
   BrainCircuit,
   Mail,
-  LockKeyhole,
+  Lock,
   Eye,
   EyeOff,
-  ArrowRight,
-  UserRound,
+  User,
 } from "lucide-react";
+
 import api from "../services/api";
-import "./Auth.css";
+import "./auth.css";
 
-function Auth() {
+export default function Auth() {
   const navigate = useNavigate();
-
   const [mode, setMode] = useState("login");
   const [showPassword, setShowPassword] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [success, setSuccess] = useState("");
-  const [rememberMe, setRememberMe] = useState(true);
 
   const [form, setForm] = useState({
-    username: "",
     email: "",
     password: "",
+    full_name: "",
+    confirm_password: "",
   });
 
-  const isRegister = mode === "register";
-
-  function handleChange(event) {
-    const { name, value } = event.target;
-
-    setForm((previous) => ({
-      ...previous,
-      [name]: value,
-    }));
+  function update(field, value) {
+    setForm((prev) => ({ ...prev, [field]: value }));
+    setError("");
   }
 
-  function switchMode(nextMode) {
-    setMode(nextMode);
+  function switchMode(next) {
+    setMode(next);
     setError("");
-    setSuccess("");
+    setForm({
+      email: "",
+      password: "",
+      full_name: "",
+      confirm_password: "",
+    });
   }
 
   async function handleSubmit(event) {
     event.preventDefault();
-
-    setError("");
-    setSuccess("");
     setLoading(true);
+    setError("");
 
     try {
-      if (isRegister) {
-        await api.post("/auth/register", {
-          username: form.username,
-          email: form.email,
-          password: form.password,
-        });
-
-        setSuccess("Account created successfully. You can now sign in.");
-
-        setMode("login");
-
-        setForm((previous) => ({
-          ...previous,
-          password: "",
-        }));
-      } else {
+      if (mode === "login") {
         const response = await api.post("/auth/login", {
           email: form.email,
           password: form.password,
-          remember_me: rememberMe,
-        }, {
-          timeout: 120000,
         });
 
-        const token = response.data.access_token;
+        const token = response.data?.access_token;
 
         if (!token) {
-          throw new Error("The server did not return an access token.");
+          throw new Error("No access token returned.");
         }
 
         localStorage.setItem("access_token", token);
+        // Redirect to dashboard after successful login
+        navigate("/dashboard", { replace: true });
+      } else {
+        if (form.password !== form.confirm_password) {
+          throw new Error("Passwords do not match.");
+        }
 
-        navigate("/dashboard");
+        if (form.password.length < 6) {
+          throw new Error("Password must be at least 6 characters.");
+        }
+
+        await api.post("/auth/register", {
+          email: form.email,
+          password: form.password,
+          full_name: form.full_name,
+        });
+
+        setError("Account created. Please sign in.");
+        setMode("login");
       }
     } catch (err) {
-      const detail = err.response?.data?.detail;
-
       setError(
-        typeof detail === "string"
-          ? detail
-          : Array.isArray(detail)
-            ? detail.map((item) => item.msg).join(", ")
-            : err.message || "Something went wrong. Please try again."
+        err.response?.data?.detail ||
+          err.message ||
+          "Something went wrong."
       );
     } finally {
       setLoading(false);
@@ -103,147 +94,183 @@ function Auth() {
   }
 
   return (
-    <main className="auth-page">
-
-      {/* Left branding panel */}
-      <section className="auth-brand-panel">
-        <a href="/" className="auth-brand">
-          <BrainCircuit size={58} strokeWidth={1.5} />
-          <h1>ResearchMind</h1>
-        </a>
-
-        <p className="auth-tagline">
-          Explore. Analyze. Discover.
-        </p>
-
-        <div className="auth-brand-footer">
-          Intelligent research starts here.
+    <div className="auth-page">
+      <div className="auth-brand">
+        <div className="auth-brand-inner">
+          <div className="auth-brand-logo">
+            <BrainCircuit size={56} />
+          </div>
+          <h1 className="auth-brand-title">ResearchMind</h1>
+          <p className="auth-brand-tagline">
+            Explore. Analyze. Discover.
+          </p>
         </div>
-      </section>
+      </div>
 
-      {/* Right form panel */}
-      <section className="auth-form-panel">
-        <div className="auth-card">
-
-          {/* Tabs */}
-          <div className="auth-tabs">
+      <div className="auth-form-panel">
+        <div className="auth-form-card">
+          <div className="auth-tabs" role="tablist">
             <button
-              className={mode === "login" ? "active" : ""}
-              onClick={() => switchMode("login")}
               type="button"
+              role="tab"
+              aria-selected={mode === "login"}
+              className={`auth-tab ${mode === "login" ? "active" : ""}`}
+              onClick={() => switchMode("login")}
             >
               Login
             </button>
-
             <button
-              className={mode === "register" ? "active" : ""}
-              onClick={() => switchMode("register")}
               type="button"
+              role="tab"
+              aria-selected={mode === "register"}
+              className={`auth-tab ${mode === "register" ? "active" : ""}`}
+              onClick={() => switchMode("register")}
             >
               Register
             </button>
           </div>
 
-          <div className="auth-heading">
-            <h2>
-              {isRegister ? "Create Your Account" : "Welcome Back!"}
-            </h2>
+          {mode === "login" ? (
+            <>
+              <h2 className="auth-heading">Welcome Back!</h2>
+              <p className="auth-subheading">
+                Sign in to continue your research journey
+              </p>
+            </>
+          ) : (
+            <>
+              <h2 className="auth-heading">Create Account</h2>
+              <p className="auth-subheading">
+                Start your research journey with ResearchMind
+              </p>
+            </>
+          )}
 
-            <p>
-              {isRegister
-                ? "Join ResearchMind and begin your research journey."
-                : "Sign in to continue your research journey."}
-            </p>
-          </div>
+          <form className="auth-form" onSubmit={handleSubmit} noValidate>
+            {mode === "register" && (
+              <div className="auth-field">
+                <label className="auth-label" htmlFor="full_name">
+                  Full name
+                </label>
+                <div className="auth-input-wrap">
+                  <User size={16} className="auth-input-icon" />
+                  <input
+                    id="full_name"
+                    type="text"
+                    className="auth-input"
+                    placeholder="John Doe"
+                    value={form.full_name}
+                    onChange={(event) =>
+                      update("full_name", event.target.value)
+                    }
+                    required
+                  />
+                </div>
+              </div>
+            )}
 
-          <form onSubmit={handleSubmit} className="auth-form">
-
-            {isRegister && (
-              <label className="auth-input">
-                <UserRound size={19} />
-
+            <div className="auth-field">
+              <label className="auth-label" htmlFor="email">
+                Email address
+              </label>
+              <div className="auth-input-wrap">
+                <Mail size={16} className="auth-input-icon" />
                 <input
-                  type="text"
-                  name="username"
-                  placeholder="Username"
-                  value={form.username}
-                  onChange={handleChange}
-                  minLength={3}
-                  maxLength={100}
+                  id="email"
+                  type="email"
+                  className="auth-input"
+                  placeholder="you@example.com"
+                  value={form.email}
+                  onChange={(event) => update("email", event.target.value)}
                   required
                 />
+              </div>
+            </div>
+
+            <div className="auth-field">
+              <label className="auth-label" htmlFor="password">
+                Password
               </label>
-            )}
+              <div className="auth-input-wrap">
+                <Lock size={16} className="auth-input-icon" />
+                <input
+                  id="password"
+                  type={showPassword ? "text" : "password"}
+                  className="auth-input"
+                  placeholder="••••••••"
+                  value={form.password}
+                  onChange={(event) =>
+                    update("password", event.target.value)
+                  }
+                  required
+                />
+                <button
+                  type="button"
+                  className="auth-eye"
+                  onClick={() => setShowPassword((v) => !v)}
+                  aria-label="Toggle password visibility"
+                >
+                  {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
 
-            <label className="auth-input">
-              <Mail size={19} />
-
-              <input
-                type="email"
-                name="email"
-                placeholder="Email address"
-                value={form.email}
-                onChange={handleChange}
-                required
-              />
-            </label>
-
-            <label className="auth-input">
-              <LockKeyhole size={19} />
-
-              <input
-                type={showPassword ? "text" : "password"}
-                name="password"
-                placeholder="Password"
-                value={form.password}
-                onChange={handleChange}
-                minLength={8}
-                maxLength={128}
-                required
-              />
-
-              <button
-                type="button"
-                className="password-toggle"
-                onClick={() => setShowPassword((value) => !value)}
-                aria-label={showPassword ? "Hide password" : "Show password"}
-              >
-                {showPassword ? <EyeOff size={19} /> : <Eye size={19} />}
-              </button>
-            </label>
-
-            {!isRegister && (
-              <div className="auth-options">
-                <span className="remember-option">
+            {mode === "register" && (
+              <div className="auth-field">
+                <label className="auth-label" htmlFor="confirm_password">
+                  Confirm password
+                </label>
+                <div className="auth-input-wrap">
+                  <Lock size={16} className="auth-input-icon" />
                   <input
-                    type="checkbox"
-                    id="remember"
-                    checked={rememberMe}
+                    id="confirm_password"
+                    type={showConfirm ? "text" : "password"}
+                    className="auth-input"
+                    placeholder="••••••••"
+                    value={form.confirm_password}
                     onChange={(event) =>
-                      setRememberMe(event.target.checked)
+                      update("confirm_password", event.target.value)
                     }
+                    required
                   />
-
-                  <label htmlFor="remember">
-                    Remember me
-                  </label>
-                </span>
-
-                <span className="forgot-label">
-                  Forgot password?
-                </span>
+                  <button
+                    type="button"
+                    className="auth-eye"
+                    onClick={() => setShowConfirm((v) => !v)}
+                    aria-label="Toggle password visibility"
+                  >
+                    {showConfirm ? <EyeOff size={16} /> : <Eye size={16} />}
+                  </button>
+                </div>
               </div>
             )}
+
+            <div className="auth-switch-row">
+              {mode === "login" ? (
+                <span className="auth-switch">
+                  Don't have an account?{" "}
+                  <button type="button" onClick={() => switchMode("register")}>
+                    Sign up
+                  </button>
+                </span>
+              ) : (
+                <span className="auth-switch">
+                  Already have an account?{" "}
+                  <button type="button" onClick={() => switchMode("login")}>
+                    Sign in
+                  </button>
+                </span>
+              )}
+            </div>
 
             {error && (
-              <div className="auth-message error-message">
+              <div
+                className={`auth-message ${
+                  error.includes("created") ? "success" : "error"
+                }`}
+                role="alert"
+              >
                 {error}
-              </div>
-            )}
-
-            {success && (
-              <div className="auth-message success-message">
-                {success}
               </div>
             )}
 
@@ -254,35 +281,13 @@ function Auth() {
             >
               {loading
                 ? "Please wait..."
-                : isRegister
-                  ? "Create Account"
-                  : "Sign In"}
-
-              {!loading && <ArrowRight size={18} />}
+                : mode === "login"
+                  ? "Sign In"
+                  : "Create Account"}
             </button>
-
           </form>
-
-          <p className="auth-switch">
-            {isRegister
-              ? "Already have an account?"
-              : "Don't have an account?"}
-
-            <button
-              type="button"
-              onClick={() =>
-                switchMode(isRegister ? "login" : "register")
-              }
-            >
-              {isRegister ? "Sign in" : "Sign up"}
-            </button>
-          </p>
-
         </div>
-      </section>
-
-    </main>
+      </div>
+    </div>
   );
 }
-
-export default Auth;

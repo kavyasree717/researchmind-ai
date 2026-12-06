@@ -1,15 +1,29 @@
 
 import fitz
+from hashlib import sha256
 import re
+from collections.abc import Mapping, Sequence
+from typing import TypedDict
 
 
-def extract_text_from_pdf(file_bytes: bytes) -> list[dict]:
+class ExtractedPage(TypedDict):
+    page_number: int
+    text: str
+
+
+class ExtractedChunk(TypedDict):
+    chunk_index: int
+    page_number: int
+    content: str
+
+
+def extract_text_from_pdf(file_bytes: bytes) -> list[ExtractedPage]:
     """
     Extract text from every page of a PDF.
     Returns page-wise text.
     """
 
-    pages = []
+    pages: list[ExtractedPage] = []
 
     with fitz.open(stream=file_bytes, filetype="pdf") as pdf:
 
@@ -36,11 +50,23 @@ def extract_text_from_pdf(file_bytes: bytes) -> list[dict]:
     return pages
 
 
+def hash_extracted_content(
+    pages: Sequence[Mapping[str, object]],
+) -> str:
+    normalized_text = "\n".join(
+        re.sub(r"\s+", " ", str(page.get("text") or "")).strip().casefold()
+        for page in pages
+    )
+    if not normalized_text.strip():
+        raise ValueError("Cannot hash a document with no extracted text.")
+    return sha256(normalized_text.encode("utf-8")).hexdigest()
+
+
 def create_chunks(
-    pages: list[dict],
+    pages: Sequence[Mapping[str, object]],
     chunk_size: int = 1000,
     overlap: int = 200
-) -> list[dict]:
+) -> list[ExtractedChunk]:
     """
     Split page text into overlapping character-based chunks.
     """
@@ -48,12 +74,15 @@ def create_chunks(
     if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
         raise ValueError("Invalid chunk_size or overlap")
 
-    chunks = []
+    chunks: list[ExtractedChunk] = []
     chunk_id = 0
 
     for page in pages:
 
-        text = page["text"]
+        text = page.get("text")
+        page_number = page.get("page_number")
+        if not isinstance(text, str) or not isinstance(page_number, int):
+            raise ValueError("Each page requires text and a page number.")
         start = 0
 
         while start < len(text):
@@ -64,7 +93,7 @@ def create_chunks(
             if chunk_text:
                 chunks.append({
                     "chunk_index": chunk_id,
-                    "page_number": page["page_number"],
+                    "page_number": page_number,
                     "content": chunk_text
                 })
                 chunk_id += 1

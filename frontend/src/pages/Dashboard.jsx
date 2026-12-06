@@ -1,296 +1,170 @@
-
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import {
   FileText,
-  CircleCheck,
-  Play,
-  ChartNoAxesColumn,
-  ArrowRight,
-  Bell,
-  Search,
-  Clock3,
-  Sprout,
-  FlaskConical,
-  Scale,
-  GraduationCap,
-  Landmark,
-  BrainCircuit,
+  CheckCircle2,
+  PlayCircle,
+  BarChart3,
+  ChevronRight,
+  TrendingUp,
 } from "lucide-react";
 
 import api from "../services/api";
 import Sidebar from "../components/Sidebar";
 import "./Dashboard.css";
 
-const domainIcons = {
-  scientific: FlaskConical,
-  agriculture: Sprout,
-  government_policy: Landmark,
-  education: GraduationCap,
-  law: Scale,
-};
+const statCards = [
+  { id: "total", label: "Total Research", icon: FileText, color: "forest" },
+  { id: "completed", label: "Completed", icon: CheckCircle2, color: "success" },
+  { id: "in_progress", label: "In Progress", icon: PlayCircle, color: "accent" },
+  { id: "saved", label: "Saved Reports", icon: BarChart3, color: "info" },
+];
 
-function formatTime(dateString) {
-  if (!dateString) return "Recently";
-
-  const date = new Date(dateString);
-  if (Number.isNaN(date.getTime())) return "Recently";
-
-  return date.toLocaleDateString(undefined, {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
-}
-
-function formatDomain(domain) {
-  const names = {
-    scientific: "Scientific Research",
-    agriculture: "Agriculture",
-    government_policy: "Government & Public Policy",
-    education: "Education",
-    law: "Law",
+function getThumbnail(domain) {
+  const map = {
+    agriculture: "https://images.unsplash.com/photo-1625246333195-78d9c38ad449?w=200&q=80",
+    scientific: "https://images.unsplash.com/photo-1532094349884-543bc11b234d?w=200&q=80",
+    medical: "https://images.unsplash.com/photo-1576091160399-112ba8d25d1d?w=200&q=80",
+    law: "https://images.unsplash.com/photo-1589829085413-56de8ae18c73?w=200&q=80",
+    education: "https://images.unsplash.com/photo-1503676260728-1c00da094a0b?w=200&q=80",
+    government_policy: "https://images.unsplash.com/photo-1541872703-74c5963631df?w=200&q=80",
   };
-
-  return names[domain] || domain || "Research";
+  return map[domain] || "https://images.unsplash.com/photo-1454165804606-c3d57bc86b40?w=200&q=80";
 }
 
-function Dashboard() {
+export default function Dashboard() {
+  const navigate = useNavigate();
   const [user, setUser] = useState(null);
-  const [history, setHistory] = useState([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [recentHistory, setRecentHistory] = useState([]);
+  const [stats, setStats] = useState({ total: 0, completed: 0, in_progress: 0, saved: 0 });
 
   useEffect(() => {
-    async function loadDashboard() {
+    let cancelled = false;
+
+    async function loadData() {
       try {
-        const [userResponse, historyResponse] = await Promise.all([
-          api.get("/auth/me"),
-          api.get("/research/history", {
-            params: { limit: 5, offset: 0 },
-          }),
-        ]);
+        const userRes = await api.get("/auth/me");
+        if (!cancelled) setUser(userRes.data || {});
 
-        setUser(userResponse.data);
+        const historyRes = await api.get("/research/history?limit=100&offset=0");
+        const allItems = Array.isArray(historyRes.data?.history) ? historyRes.data.history : [];
 
-        const records = historyResponse.data.history || [];
-        setHistory(records);
-        setTotal(historyResponse.data.total ?? records.length);
+        if (!cancelled) {
+          setRecentHistory(allItems.slice(0, 5));
+
+          const total = allItems.length;
+          const completed = allItems.filter((i) => i.status === "completed" || i.status === "active").length;
+          const inProgress = allItems.filter((i) => i.status === "running" || i.status === "pending").length;
+          const saved = allItems.filter((i) => i.has_report || i.status === "completed" || i.status === "active").length;
+
+          setStats({ total, completed, in_progress: inProgress, saved });
+        }
       } catch (err) {
-        setError(
-          err.response?.data?.detail ||
-          "Unable to load dashboard information."
-        );
-      } finally {
-        setLoading(false);
+        console.error("Dashboard load failed", err);
       }
     }
 
-    loadDashboard();
+    loadData();
+    return () => { cancelled = true; };
   }, []);
 
-  const completed = history.filter(
-    (item) => item.status === "completed"
-  ).length;
+  const firstName = (user?.full_name || user?.name || "Researcher").split(" ")[0];
 
-  const inProgress = history.filter(
-    (item) => item.status === "running"
-  ).length;
-
-  const savedReports = history.filter(
-    (item) => item.report
-  ).length;
+  // NEW: Fetch full report data before navigating
+  async function handleViewReport(item) {
+    try {
+      const res = await api.get(`/research/history/${item.run_id}`);
+      navigate(`/report/${item.run_id}`, { state: { result: res.data } });
+    } catch (err) {
+      console.error("Failed to load report details", err);
+      // Fallback: navigate anyway and let Report.jsx try to fetch
+      navigate(`/report/${item.run_id}`);
+    }
+  }
 
   return (
-    <div className="dashboard-layout">
+    <div className="app-layout">
+      <Sidebar />
 
-      <Sidebar user={user} />
-
-      <main className="dashboard-main">
-
-        <header className="dashboard-header">
+      <main className="page dashboard-page">
+        <header className="page-header dashboard-header">
           <div>
-            <h1>
-              Welcome back{user?.username ? `, ${user.username}` : ""}!
-            </h1>
-            <p>Here's your research overview.</p>
+            <h1 className="dashboard-welcome">Welcome back, {firstName}!</h1>
+            <p className="page-subtitle">Here's your research overview.</p>
           </div>
-
-          <button
-            className="notification-button"
-            title="Notifications"
-            aria-label="Notifications"
-          >
-            <Bell size={21} />
-          </button>
         </header>
 
-        {loading ? (
-          <div className="dashboard-message">
-            Loading your research overview...
-          </div>
-        ) : error ? (
-          <div className="dashboard-error">
-            {error}
-            <p>
-              Check that the backend is running and the research history
-              endpoint is registered.
-            </p>
-          </div>
-        ) : (
-          <>
-            {/* Statistics */}
-            <section className="stats-grid">
-
-              <StatCard
-                icon={<FileText />}
-                label="Total Research"
-                value={total}
-                color="green"
-              />
-
-              <StatCard
-                icon={<CircleCheck />}
-                label="Completed"
-                value={completed}
-                color="success"
-              />
-
-              <StatCard
-                icon={<Play />}
-                label="In Progress"
-                value={inProgress}
-                color="yellow"
-              />
-
-              <StatCard
-                icon={<ChartNoAxesColumn />}
-                label="Saved Reports"
-                value={savedReports}
-                color="brown"
-              />
-
-            </section>
-
-            {/* Recent research */}
-            <section className="recent-section">
-
-              <div className="section-heading">
-                <div>
-                  <h2>Recent Research</h2>
-                  <p>Your latest research sessions.</p>
+        <section className="stats-grid">
+          {statCards.map((stat) => {
+            const Icon = stat.icon;
+            return (
+              <div className="stat-card" key={stat.id}>
+                <div className={`stat-icon stat-icon-${stat.color}`}>
+                  <Icon size={20} />
                 </div>
-
-                <Link to="/history" className="view-all">
-                  View all <ArrowRight size={16} />
-                </Link>
+                <div className="stat-info">
+                  <span className="stat-label">{stat.label}</span>
+                  <span className="stat-value">{stats[stat.id] || 0}</span>
+                </div>
               </div>
+            );
+          })}
+        </section>
 
-              <div className="recent-content">
+        <section className="dashboard-content">
+          <div className="recent-research">
+            <div className="section-header">
+              <h2 className="section-title">Recent Research</h2>
+              <button className="link-btn" onClick={() => navigate("/history")}>
+                View all <ChevronRight size={14} />
+              </button>
+            </div>
 
-                <div className="recent-list">
-
-                  {history.length === 0 ? (
-                    <div className="empty-research">
-                      <Search size={30} />
-                      <h3>No research yet</h3>
-                      <p>Your completed research will appear here.</p>
-                      <Link to="/research" className="primary-btn">
-                        Start Research
-                      </Link>
+            <div className="research-list">
+              {recentHistory.length === 0 ? (
+                <div className="empty-state">
+                  <FileText size={32} className="text-muted" />
+                  <p>No research yet. Start your first project!</p>
+                </div>
+              ) : (
+                recentHistory.map((item) => (
+                  <div
+                    key={item.run_id}
+                    className="research-item"
+                    onClick={() => handleViewReport(item)}
+                  >
+                    <img
+                      src={getThumbnail(item.domain)}
+                      alt=""
+                      className="research-thumb"
+                      onError={(e) => { e.target.style.display = 'none'; }}
+                    />
+                    <div className="research-details">
+                      <h3 className="research-title">{item.query || "Untitled Research"}</h3>
+                      <div className="research-meta">
+                        <span className="badge badge-muted">{item.domain || "General"}</span>
+                        <span className="text-muted text-sm">
+                          {item.status} • {item.started_at ? new Date(item.started_at).toLocaleDateString() : "Recently"}
+                        </span>
+                      </div>
                     </div>
-                  ) : (
-                    history.map((item) => {
-                      const DomainIcon =
-                        domainIcons[item.domain] || FlaskConical;
-
-                      return (
-                        <Link
-                          to={`/history/${item.run_id}`}
-                          className="recent-item"
-                          key={item.run_id}
-                        >
-                          <div className="recent-icon">
-                            <DomainIcon size={22} />
-                          </div>
-
-                          <div className="recent-details">
-                            <strong>{item.query}</strong>
-                            <span>
-                              {formatDomain(item.domain)}
-                              <span className="dot">•</span>
-                              <Clock3 size={12} />
-                              {formatTime(item.created_at)}
-                            </span>
-                          </div>
-
-                          <div className={`status status-${item.status}`}>
-                            {item.status || "Unknown"}
-                          </div>
-
-                          <ArrowRight
-                            className="recent-arrow"
-                            size={17}
-                          />
-                        </Link>
-                      );
-                    })
-                  )}
-
-                </div>
-
-                <aside className="dashboard-quote">
-                  <div className="quote-icon">
-                    <BrainCircuitIcon />
+                    <ChevronRight size={18} className="text-subtle" />
                   </div>
+                ))
+              )}
+            </div>
+          </div>
 
-                  <h3>
-                    Research is the key to a better tomorrow.
-                  </h3>
-
-                  <ChartNoAxesColumn size={48} />
-                </aside>
-
+          <aside className="quote-card">
+            <div className="quote-content">
+              <h3>Research is the key to a better tomorrow.</h3>
+              <div className="quote-icon">
+                <TrendingUp size={24} />
               </div>
-            </section>
-
-            {/* Quick action */}
-            <section className="dashboard-action">
-              <div>
-                <h2>Ready to explore something new?</h2>
-                <p>Start a research session with your AI agents.</p>
-              </div>
-
-              <Link to="/research" className="primary-btn">
-                New Research <ArrowRight size={17} />
-              </Link>
-            </section>
-          </>
-        )}
-
+            </div>
+          </aside>
+        </section>
       </main>
     </div>
   );
 }
-
-function BrainCircuitIcon() {
-  return <BrainCircuit size={27} />;
-}
-
-function StatCard({ icon, label, value, color }) {
-  return (
-    <article className="stat-card">
-      <div className={`stat-icon ${color}`}>
-        {icon}
-      </div>
-
-      <div>
-        <p>{label}</p>
-        <strong>{value}</strong>
-      </div>
-    </article>
-  );
-}
-
-export default Dashboard;

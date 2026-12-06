@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 from uuid import UUID
 
 import jwt
@@ -75,6 +76,62 @@ def decode_token(token: str) -> dict:
         settings.secret_key,
         algorithms=[ALGORITHM],
     )
+
+
+def create_research_plan_token(
+    user_id: str,
+    query: str,
+    domain: str | None,
+    use_web: bool | None,
+    use_documents: bool | None,
+    analysis: dict,
+) -> str:
+    payload = {
+        "sub": str(user_id),
+        "type": "research_plan",
+        "query_hash": hashlib.sha256(query.encode("utf-8")).hexdigest(),
+        "domain": domain,
+        "use_web": use_web,
+        "use_documents": use_documents,
+        "analysis": analysis,
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }
+    return jwt.encode(payload, settings.secret_key, algorithm=ALGORITHM)
+
+
+def verify_research_plan_token(
+    token: str,
+    user_id: str,
+    query: str,
+    domain: str | None,
+    use_web: bool | None,
+    use_documents: bool | None,
+) -> dict:
+    try:
+        payload = decode_token(token)
+    except InvalidTokenError as exc:
+        raise ValueError("Research plan is invalid or expired.") from exc
+    expected_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()
+    token_docs = payload.get("use_documents")
+    docs_matches = (
+        token_docs == use_documents
+        if (token_docs is None or use_documents is None)
+        else bool(token_docs) == bool(use_documents)
+    )
+    if (
+        payload.get("type") != "research_plan"
+        or payload.get("sub") != str(user_id)
+        or payload.get("query_hash") != expected_hash
+        or payload.get("domain") != domain
+        or payload.get("use_web") != use_web
+        or not docs_matches
+    ):
+        raise ValueError("Research plan does not match this request.")
+
+    analysis = payload.get("analysis")
+    if not isinstance(analysis, dict):
+        raise ValueError("Research plan contains invalid analysis.")
+    return analysis
 
 
 def get_current_user(
